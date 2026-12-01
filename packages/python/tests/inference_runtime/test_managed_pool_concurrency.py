@@ -650,3 +650,94 @@ def test_run_blocking_until_complete_shields_cancellation_and_handles_inner_canc
             loop.run_in_executor = original  # type: ignore[method-assign]
 
     _run(scenario())
+
+
+def test_observer_callbacks_and_snapshot_extra_hook() -> None:
+    async def scenario() -> None:
+        events: list[tuple[object, ...]] = []
+        sizes: list[int] = []
+
+        pool = ManagedLruPool(
+            1,
+            lambda key: BuildArtifact(_Resource(key)),
+            str,
+            lambda: None,
+            on_load=lambda key, load_ms, evicted: events.append(
+                ("load", key, load_ms >= 0, evicted)
+            ),
+            on_evict=lambda key, reason: events.append(("evict", key, reason)),
+            on_idle_unload=lambda count: events.append(("idle_unload", count)),
+            on_size_change=lambda size: sizes.append(size),
+            snapshot_extra=lambda entries: {
+                "provider": "CUDAExecutionProvider" if entries else None,
+                "ort_providers": [key for key, _res, _att in entries],
+            },
+        )
+        await pool.warmup("m1")
+        snap1 = await pool.snapshot()
+        assert snap1["provider"] == "CUDAExecutionProvider"
+        assert snap1["ort_providers"] == ["m1"]
+
+        await pool.warmup("m2")
+        assert ("evict", "m1", "lru") in events
+        assert ("load", "m2", True, "m1") in events
+
+        import time as _time
+
+        unloaded = await pool.unload_idle(idle_before=_time.monotonic() + 10)
+        assert unloaded == 1
+        assert ("evict", "m2", "idle_timeout") in events
+        assert ("idle_unload", 1) in events
+        assert sizes == [1, 0, 1, 0]
+
+        # Broken observer callback must never crash pool operations.
+        bad_pool = ManagedLruPool(
+            1,
+            lambda key: BuildArtifact(_Resource(key)),
+            str,
+            lambda: None,
+            on_load=lambda *_a: (_ for _ in ()).throw(RuntimeError("metrics down")),
+            on_size_change=lambda *_a: (_ for _ in ()).throw(RuntimeError("metrics down")),
+        )
+        await bad_pool.warmup("ok")
+        assert bad_pool.is_loaded("ok")
+        await pool.shutdown()
+        await bad_pool.shutdown()
+
+    _run(scenario())
+
+
+def test_unload_idle_with_include_sessions_false_skips_active_sessions() -> None:
+    async def scenario() -> None:
+        import time as _time
+
+        @dataclass
+        class _SessionResource(_Resource):
+            active_sessions: int = 0
+
+        res = _SessionResource("vid", active_sessions=1)
+        pool = ManagedLruPool(1, lambda _k: BuildArtifact(res), str, lambda: None)
+        await pool.warmup("vid")
+
+        assert (
+            await pool.unload_idle(
+                idle_before=_time.monotonic() + 10, include_sessions=False
+            )
+            == 0
+        )
+        assert pool.is_loaded("vid")
+
+        with pytest.raises(ManagedPoolBusyError):
+            await pool.unload_all(reason="manual", include_sessions=False)
+
+        res.active_sessions = 0
+        assert (
+            await pool.unload_idle(
+                idle_before=_time.monotonic() + 10, include_sessions=False
+            )
+            == 1
+        )
+        assert not pool.loaded
+        await pool.shutdown()
+
+    _run(scenario())

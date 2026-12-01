@@ -8,9 +8,10 @@ worker process that owns the model pool(s).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -645,35 +646,69 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         terminal_cpu_enabled: bool = False,
         allow_legacy_workloads: bool = True,
         pool_id: str = "models",
+        pool_ids: Sequence[str] | None = None,
         pools: Mapping[str, LifecyclePool] | None = None,
+        session_owned_pool_ids: Iterable[str] = (),
         retire_sessions: Callable[[], Awaitable[None]] | None = None,
+        legacy_unload_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         if expected_gpu_resource_id and not expected_registry_id:
             raise ValueError("GPU lifecycle identity requires a registry identity")
         if pool is not None and pools is not None:
             raise ValueError("provide either pool or pools, not both")
+
+        self._composite_pool: LifecyclePool | None = None
         if pools is not None:
             if not pools:
                 raise ValueError("pools mapping must not be empty")
             self._pools: dict[str, LifecyclePool] = dict(pools)
             self._single_pool_mode = False
+            self._terminal_pool_ids = tuple(self._pools.keys())
+            if pool_ids is not None and tuple(pool_ids) != self._terminal_pool_ids:
+                raise ValueError("pool_ids must match pools keys when both are given")
         elif isinstance(pool, Mapping):
             if not pool:
                 raise ValueError("pools mapping must not be empty")
             self._pools = dict(pool)
             self._single_pool_mode = False
+            self._terminal_pool_ids = tuple(self._pools.keys())
+            if pool_ids is not None and tuple(pool_ids) != self._terminal_pool_ids:
+                raise ValueError("pool_ids must match pools keys when both are given")
         elif pool is not None:
-            self._pools = {pool_id: pool}
-            self._single_pool_mode = True
+            if pool_ids is not None:
+                ids = tuple(pool_ids)
+                if not ids or len(set(ids)) != len(ids):
+                    raise ValueError("pool_ids must be non-empty and unique")
+                if len(ids) == 1:
+                    self._pools = {ids[0]: pool}
+                    self._single_pool_mode = True
+                else:
+                    self._pools = {ids[0]: pool}
+                    self._single_pool_mode = False
+                    self._composite_pool = pool
+                self._terminal_pool_ids = ids
+            else:
+                self._pools = {pool_id: pool}
+                self._single_pool_mode = True
+                self._terminal_pool_ids = (pool_id,)
         else:
             raise ValueError("a pool or pools mapping is required")
+
+        self._session_owned_pool_ids = frozenset(session_owned_pool_ids)
+        unknown_session_pools = self._session_owned_pool_ids - set(
+            self._terminal_pool_ids
+        )
+        if unknown_session_pools:
+            raise ValueError(
+                f"unknown session_owned_pool_ids: {sorted(unknown_session_pools)}"
+            )
 
         self._expected_registry_id = expected_registry_id
         self._expected_gpu_resource_id = expected_gpu_resource_id
         self._terminal_cpu_enabled = terminal_cpu_enabled
-        self._terminal_pool_ids = tuple(self._pools.keys())
         self._allow_legacy_workloads = allow_legacy_workloads
         self._retire_sessions = retire_sessions
+        self._legacy_unload_fn = legacy_unload_fn
         self._expected_identity = (
             BoundLifecycleIdentity(
                 backend_registry_id=expected_registry_id,
@@ -787,16 +822,10 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             return state.terminal_task
         return None
 
-    async def _snapshot_pools(
-        self,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-        per_pool: dict[str, dict[str, Any]] = {}
-        for pid, pool in self._pools.items():
-            per_pool[pid] = await pool.snapshot()
-        if self._single_pool_mode:
-            only = per_pool[self._terminal_pool_ids[0]]
-            return per_pool, only
-
+    @staticmethod
+    def _aggregate_pool_snapshots(
+        per_pool: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
         gpu_values = [snap["gpu_resident"] for snap in per_pool.values()]
         if any(val is True for val in gpu_values):
             gpu_resident: bool | None = True
@@ -810,7 +839,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             for snap in per_pool.values()
             if snap.get("device") is not None
         }
-        aggregate: dict[str, Any] = {
+        return {
             "cap": sum(int(snap["cap"]) for snap in per_pool.values()),
             "current_size": sum(
                 int(snap["current_size"]) for snap in per_pool.values()
@@ -831,12 +860,44 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             ),
             "pools": per_pool,
         }
-        return per_pool, aggregate
+
+    async def _snapshot_pools(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if self._composite_pool is not None:
+            snapshot_for = getattr(self._composite_pool, "snapshot_for", None)
+            if callable(snapshot_for):
+                per_pool = {
+                    pid: await snapshot_for(pid) for pid in self._terminal_pool_ids
+                }
+                return per_pool, self._aggregate_pool_snapshots(per_pool)
+            raw = await self._composite_pool.snapshot()
+            raw_pools = raw.get("pools")
+            if isinstance(raw_pools, Mapping):
+                per_pool = {
+                    pid: dict(raw_pools[pid]) for pid in self._terminal_pool_ids
+                }
+            else:
+                per_pool = {pid: raw for pid in self._terminal_pool_ids}
+            return per_pool, raw
+
+        per_pool = {}
+        for pid, pool in self._pools.items():
+            per_pool[pid] = await pool.snapshot()
+        if self._single_pool_mode:
+            only = per_pool[self._terminal_pool_ids[0]]
+            return per_pool, only
+        return per_pool, self._aggregate_pool_snapshots(per_pool)
+
+    def _unique_pools(self) -> tuple[LifecyclePool, ...]:
+        if self._composite_pool is not None:
+            return (self._composite_pool,)
+        return tuple(self._pools.values())
 
     async def _unload_all_pools(self, *, reason: str, force_cleanup: bool) -> int:
         total = 0
         first_error: BaseException | None = None
-        for pool in self._pools.values():
+        for pool in self._unique_pools():
             try:
                 total += await pool.unload_all(
                     reason=reason, force_cleanup=force_cleanup
@@ -848,12 +909,47 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             raise first_error
         return total
 
+    @staticmethod
+    async def _call_unload_idle(
+        pool: LifecyclePool,
+        *,
+        idle_before: float,
+        pool_id: str | None,
+        include_sessions: bool,
+    ) -> int:
+        params = inspect.signature(pool.unload_idle).parameters
+        accepts_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict[str, Any] = {"idle_before": idle_before}
+        if pool_id is not None and (accepts_varkw or "pool_id" in params):
+            kwargs["pool_id"] = pool_id
+        if not include_sessions and (accepts_varkw or "include_sessions" in params):
+            kwargs["include_sessions"] = False
+        return await pool.unload_idle(**kwargs)
+
+    async def _unload_idle_pool(self, pid: str, *, idle_before: float) -> int:
+        include_sessions = pid not in self._session_owned_pool_ids
+        if self._composite_pool is not None:
+            return await self._call_unload_idle(
+                self._composite_pool,
+                idle_before=idle_before,
+                pool_id=pid,
+                include_sessions=include_sessions,
+            )
+        return await self._call_unload_idle(
+            self._pools[pid],
+            idle_before=idle_before,
+            pool_id=None,
+            include_sessions=include_sessions,
+        )
+
     async def _unload_idle_pools(self, *, idle_before: float) -> int:
         total = 0
         first_error: BaseException | None = None
-        for pool in self._pools.values():
+        for pid in self._terminal_pool_ids:
             try:
-                total += await pool.unload_idle(idle_before=idle_before)
+                total += await self._unload_idle_pool(pid, idle_before=idle_before)
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
@@ -863,7 +959,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
 
     async def _shutdown_pools(self) -> None:
         first_error: BaseException | None = None
-        for pool in self._pools.values():
+        for pool in self._unique_pools():
             try:
                 await pool.shutdown()
             except BaseException as exc:
@@ -1523,9 +1619,15 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
 
     async def _execute_legacy_unload(self) -> dict[str, Any]:
         try:
-            if self._retire_sessions is not None:
-                await self._retire_sessions()
-            count = await self._unload_all_pools(reason="manual", force_cleanup=True)
+            if self._legacy_unload_fn is not None:
+                result = dict(await self._legacy_unload_fn())
+            else:
+                if self._retire_sessions is not None:
+                    await self._retire_sessions()
+                count = await self._unload_all_pools(
+                    reason="manual", force_cleanup=True
+                )
+                result = {"ok": True, "unloaded": count}
         except BaseException:
             async with self._lock:
                 if isinstance(self._state, LegacyCleaning):
@@ -1554,17 +1656,33 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                         last_reset=None,
                     )
                 )
-        return {"ok": True, "unloaded": count}
+        return result
 
-    async def try_idle_unload(self, *, idle_before: float) -> int:
+    async def try_idle_unload(
+        self,
+        pool_id: str | None = None,
+        *,
+        idle_before: float,
+    ) -> int:
+        if pool_id is not None and pool_id not in self._terminal_pool_ids:
+            raise ValueError(f"unknown pool_id: {pool_id!r}")
         async with self._lock:
             if (
                 not isinstance(self._state, (LegacyIdle, EnforceOpen, EnforceIdle))
                 or self._active
             ):
                 return 0
-            _per_pool, snapshot = await self._snapshot_pools()
-            if self._pool_is_active(snapshot) or snapshot["current_size"] == 0:
+            per_pool, snapshot = await self._snapshot_pools()
+            if self._pool_is_active(snapshot):
+                return 0
+            if pool_id is not None:
+                target_snap = per_pool[pool_id]
+                if (
+                    self._pool_is_active(target_snap)
+                    or target_snap["current_size"] == 0
+                ):
+                    return 0
+            elif snapshot["current_size"] == 0:
                 return 0
             prev_state = self._state
             if isinstance(prev_state, LegacyIdle):
@@ -1594,6 +1712,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 )
             task = asyncio.create_task(
                 self._execute_idle_unload(
+                    pool_id=pool_id,
                     idle_before=idle_before,
                     prev_state=prev_state,
                 )
@@ -1608,11 +1727,15 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
     async def _execute_idle_unload(
         self,
         *,
+        pool_id: str | None,
         idle_before: float,
         prev_state: LegacyIdle | EnforceOpen | EnforceIdle,
     ) -> int:
         try:
-            count = await self._unload_idle_pools(idle_before=idle_before)
+            if pool_id is not None:
+                count = await self._unload_idle_pool(pool_id, idle_before=idle_before)
+            else:
+                count = await self._unload_idle_pools(idle_before=idle_before)
         except BaseException:
             async with self._lock:
                 if self._idle_unload_task is asyncio.current_task():
@@ -1649,12 +1772,14 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 or not self._state.is_idle_unload
             ):
                 return count
+            _post_per_pool, post_snapshot = await self._snapshot_pools()
+            all_trusted_empty = self._pool_is_trusted_empty(post_snapshot)
             if isinstance(prev_state, LegacyIdle):
                 managed = (
                     prev_state.generation is not None
                     and not prev_state.unmanaged_tainted
                 )
-                if count:
+                if count and all_trusted_empty:
                     self._transition_locked(
                         LegacyIdle(
                             unmanaged_tainted=prev_state.unmanaged_tainted,
@@ -1669,7 +1794,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 else:
                     self._transition_locked(prev_state)
             elif isinstance(prev_state, EnforceOpen):
-                if count:
+                if count and all_trusted_empty:
                     self._transition_locked(
                         EnforceIdle(
                             identity=prev_state.identity,

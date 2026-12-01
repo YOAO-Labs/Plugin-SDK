@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Hashable
+from collections.abc import AsyncIterator, Callable, Hashable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -220,6 +220,17 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
         device_of: Callable[[ResourceT], str | None] | None = None,
         provider_of: Callable[[ResourceT], str | None] | None = None,
         preflight: Callable[[KeyT], None] | None = None,
+        on_load: Callable[[KeyT, int, str | None], None] | None = None,
+        on_evict: Callable[[KeyT, str], None] | None = None,
+        on_idle_unload: Callable[[int], None] | None = None,
+        on_size_change: Callable[[int], None] | None = None,
+        snapshot_extra: (
+            Callable[
+                [list[tuple[KeyT, ResourceT, tuple[Any, ...]]]],
+                Mapping[str, Any],
+            ]
+            | None
+        ) = None,
         build_timeout: float = 30.0,
         build_serial_lock: asyncio.Lock | None = None,
         pool_name: str = "resources",
@@ -239,6 +250,11 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
         )
         self._provider_of = provider_of
         self._preflight = preflight
+        self._on_load = on_load
+        self._on_evict = on_evict
+        self._on_idle_unload = on_idle_unload
+        self._on_size_change = on_size_change
+        self._snapshot_extra = snapshot_extra
         self._build_timeout = build_timeout
         self._pool_name = pool_name
         self._logger = logging.getLogger(logger_name) if logger_name else logger
@@ -473,6 +489,7 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             self._retiring_artifacts[id(evicted[1].artifact)] = evicted[1].artifact
             evicted[1].artifact._invalidate_owned_states()
             self._record_evict_locked(evicted[0], "lru")
+            self._emit_observer(self._on_size_change, len(self._entries))
 
         evicted_key = evicted[0] if evicted is not None else None
         initial_stage = (
@@ -564,6 +581,9 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
                     if self._phase is PoolPhase.READY:
                         self._transition_phase_locked(PoolPhase.QUARANTINED)
                 self._assert_capacity_locked()
+                current_size = len(self._entries)
+            self._emit_observer(self._on_load, key, load_ms, evicted_key)
+            self._emit_observer(self._on_size_change, current_size)
             return _BuildResult(load_ms=load_ms, evicted_key=evicted_key)
         except BaseException as build_error:
             complete_artifact_owned = artifact is not None
@@ -741,6 +761,23 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
         if count_hit:
             entry.hit_count += 1
 
+    def _emit_observer(
+        self,
+        callback: Callable[..., Any] | None,
+        *args: Any,
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            callback(*args)
+        except Exception:  # noqa: BLE001
+            self._logger.warning(
+                "%s observer callback %r raised an error",
+                self._pool_name,
+                callback,
+                exc_info=True,
+            )
+
     def _record_evict_locked(self, key: KeyT, reason: str) -> None:
         self._last_evict = {
             "key": self._key_to_str(key),
@@ -748,6 +785,7 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             "reason": reason,
         }
         self._logger.info("%s evicted %r (reason=%s)", self._pool_name, key, reason)
+        self._emit_observer(self._on_evict, key, reason)
 
     def _reserved_build_slots_locked(self) -> int:
         return sum(key not in self._entries for key in self._builders)
@@ -808,6 +846,7 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
         reason: str = "idle",
         idle_before: float | None = None,
         force_cleanup: bool = False,
+        include_sessions: bool = True,
     ) -> int:
         """Release every entry without crossing a real pool owner."""
 
@@ -841,6 +880,14 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
                 raise ManagedPoolBusyError(
                     f"{self._pool_name} has active builders, waiters, or borrowers"
                 )
+            if not include_sessions and any(
+                entry.artifact._owned_states
+                or int(getattr(entry.artifact.resource, "active_sessions", 0)) > 0
+                for entry in self._entries.values()
+            ):
+                if reason == "idle":
+                    return 0
+                raise ManagedPoolBusyError(f"{self._pool_name} has active sessions")
 
             count = len(self._entries)
             if count == 0 and not force_cleanup:
@@ -862,6 +909,8 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             self._cleanup_in_progress = True
             if self._phase is not PoolPhase.SHUTTING_DOWN:
                 self._transition_phase_locked(PoolPhase.CLEANING)
+            if count > 0:
+                self._emit_observer(self._on_size_change, 0)
 
         cleanup = asyncio.create_task(self._release_artifacts(artifacts))
         cancelled = False
@@ -895,6 +944,8 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             raise cleanup_error
         if cancelled:
             raise asyncio.CancelledError
+        if reason == "idle" and count > 0:
+            self._emit_observer(self._on_idle_unload, count)
         return count
 
     async def _commit_cleanup_result(
@@ -923,8 +974,17 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
                         "idle_timeout" if reason == "idle" else "manual",
                     )
 
-    async def unload_idle(self, *, idle_before: float) -> int:
-        return await self.unload_all(reason="idle", idle_before=idle_before)
+    async def unload_idle(
+        self,
+        *,
+        idle_before: float,
+        include_sessions: bool = True,
+    ) -> int:
+        return await self.unload_all(
+            reason="idle",
+            idle_before=idle_before,
+            include_sessions=include_sessions,
+        )
 
     async def shutdown(self) -> None:
         async with self._lock:
@@ -1054,7 +1114,7 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             else:
                 gpu_resident = False
 
-            return {
+            base_snapshot: dict[str, Any] = {
                 "phase": self._phase.value,
                 "cap": self._cap,
                 "current_size": len(self._entries),
@@ -1081,6 +1141,19 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
                     }.values()
                 ),
             }
+            return self._extend_snapshot_locked(base_snapshot)
+
+    def _extend_snapshot_locked(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Hook for subclasses or snapshot_extra callbacks to enrich pool snapshots."""
+        if self._snapshot_extra is not None:
+            entries = [
+                (entry.key, entry.artifact.resource, entry.artifact.attachments)
+                for entry in self._entries.values()
+            ]
+            extra = self._snapshot_extra(entries)
+            if extra:
+                snapshot = {**snapshot, **extra}
+        return snapshot
 
     async def inspect_entries(
         self,

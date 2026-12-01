@@ -1029,3 +1029,260 @@ def test_lifecycle_transition_matrix_rejects_all_illegal_edges():
                     assert type(lc.state) is src_cls
 
     asyncio.run(scenario())
+
+
+def test_per_pool_idle_unload_session_owned_pool_and_enforce_generation_open():
+    """Per-pool idle unload respects session_owned_pool_ids and keeps ENFORCE open until all pools empty."""
+    from contextlib import asynccontextmanager
+    from yoao_plugin_sdk.inference.runtime import TrackerSessionManager
+
+    async def scenario():
+        key = Ed25519PrivateKey.generate()
+        img_pool = ManagedLruPool(
+            1,
+            lambda k: BuildArtifact(k),
+            str,
+            lambda: None,
+            device_of=lambda _: "cpu",
+            pool_name="image",
+        )
+        vid_pool = ManagedLruPool(
+            1,
+            lambda k: BuildArtifact(k),
+            str,
+            lambda: None,
+            device_of=lambda _: "cpu",
+            pool_name="video",
+        )
+        sessions = TrackerSessionManager()
+        lifecycle = ManagedGpuLifecycle(
+            pools={"image": img_pool, "video": vid_pool},
+            session_owned_pool_ids=("video",),
+            retire_sessions=sessions.shutdown,
+            verify_keyring={"k": key.public_key()},
+            evictable_verified=True,
+            boot_id="boot-1",
+            expected_registry_id="registry-1",
+            expected_gpu_resource_id="node/GPU-1",
+        )
+
+        def token(scope, jti, generation=None):
+            is_ctrl = scope is AdmissionScope.MODE
+            return sign_admission_token(
+                AdmissionTokenClaims(
+                    backend_registry_id="registry-1",
+                    gpu_resource_id="node/GPU-1",
+                    boot_id="boot-1",
+                    control_epoch="1",
+                    generation=generation,
+                    scope=scope,
+                    jti=jti,
+                    exp=int(time.time()) + 60,
+                    owner="owner" if is_ctrl else None,
+                    operation="mode" if is_ctrl else None,
+                ),
+                private_key=key,
+                kid="k",
+            )
+
+        await lifecycle.set_mode(
+            LifecycleModeRequest(gate="enforce", control_epoch="1"),
+            token=token(AdmissionScope.MODE, "m1"),
+        )
+        op = await lifecycle.begin_workload(
+            AdmissionScope.WARMUP,
+            generation_header="1",
+            token=token(AdmissionScope.WARMUP, "w1", generation="1"),
+        )
+        await img_pool.warmup("img-model")
+
+        @asynccontextmanager
+        async def borrow_vid():
+            async with vid_pool.borrow("vid-model") as lease:
+                yield lease, lease.resource
+
+        async def open_s(_r):
+            return {"active": True}
+
+        async def close_s(_r, _s):
+            return None
+
+        sess_token = await sessions.start(
+            binding=("vid",),
+            borrow=borrow_vid,
+            open_session=open_s,
+            close_session=close_s,
+        )
+        await op.close()
+        assert isinstance(lifecycle.state, EnforceOpen)
+
+        with pytest.raises(ValueError, match="unknown pool_id"):
+            await lifecycle.try_idle_unload("nope", idle_before=time.monotonic() + 10)
+
+        # Video pool is session-owned: idle unload passes include_sessions=False and skips.
+        assert (
+            await lifecycle.try_idle_unload("video", idle_before=time.monotonic() + 10)
+            == 0
+        )
+        assert vid_pool.is_loaded("vid-model")
+        assert isinstance(lifecycle.state, EnforceOpen)
+
+        # Image pool unloads, but aggregate is NOT empty (video still resident) -> stays EnforceOpen.
+        assert (
+            await lifecycle.try_idle_unload("image", idle_before=time.monotonic() + 10)
+            == 1
+        )
+        assert not img_pool.loaded
+        assert isinstance(lifecycle.state, EnforceOpen)
+
+        # Once video session closes, unloading video empties all pools -> transitions to EnforceIdle.
+        await sessions.close(sess_token, ("vid",))
+        assert (
+            await lifecycle.try_idle_unload("video", idle_before=time.monotonic() + 10)
+            == 1
+        )
+        assert not vid_pool.loaded
+        assert isinstance(lifecycle.state, EnforceIdle)
+        await lifecycle.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_custom_legacy_unload_fn_and_custom_pool_ids_with_composite_adapter():
+    async def scenario():
+        # 1) Custom legacy_unload_fn (e.g. grounded-sam2 / sam3) delegates legacy_unload
+        # without retiring sessions or unloading unrelated pools.
+        img_pool = ManagedLruPool(
+            1, lambda k: BuildArtifact(k), str, lambda: None, device_of=lambda _: "cpu"
+        )
+        vid_pool = ManagedLruPool(
+            1, lambda k: BuildArtifact(k), str, lambda: None, device_of=lambda _: "cpu"
+        )
+        retire_calls = 0
+
+        async def retire_sessions() -> None:
+            nonlocal retire_calls
+            retire_calls += 1
+
+        async def unload_image_only() -> dict:
+            count = await img_pool.unload_all(reason="manual", force_cleanup=True)
+            return {
+                "ok": True,
+                "unloaded": bool(count),
+                "loaded": img_pool.loaded,
+                "video_loaded": vid_pool.loaded,
+            }
+
+        lc = ManagedGpuLifecycle(
+            pools={"image": img_pool, "video": vid_pool},
+            verify_keyring={},
+            boot_id="boot-1",
+            expected_registry_id="registry-1",
+            terminal_cpu_enabled=True,
+            retire_sessions=retire_sessions,
+            legacy_unload_fn=unload_image_only,
+        )
+        await img_pool.warmup("img")
+        await vid_pool.warmup("vid")
+        res = await lc.legacy_unload()
+        assert res == {
+            "ok": True,
+            "unloaded": True,
+            "loaded": False,
+            "video_loaded": True,
+        }
+        assert retire_calls == 0
+        assert vid_pool.is_loaded("vid")
+
+        # Terminal drain still retires sessions and unloads ALL pools.
+        proof = await _stop(lc)
+        assert proof["pool_ids"] == ["image", "video"]
+        assert retire_calls == 1
+        assert not vid_pool.loaded
+        await lc.shutdown()
+
+        # 2) Single pool custom pool_id="engines" (rapidocr).
+        eng_pool = ManagedLruPool(
+            1,
+            lambda k: BuildArtifact(k),
+            str,
+            lambda: None,
+            device_of=lambda _: "cpu",
+            provider_of=lambda _: "CPUExecutionProvider",
+        )
+        lc_eng = ManagedGpuLifecycle(
+            eng_pool,
+            pool_id="engines",
+            verify_keyring={},
+            boot_id="boot-1",
+            expected_registry_id="registry-1",
+            terminal_cpu_enabled=True,
+        )
+        await eng_pool.warmup("ocr")
+        eng_res = await lc_eng.residency()
+        assert list(eng_res.pools.keys()) == ["engines"]
+        assert eng_res.pools["engines"].provider == "CPUExecutionProvider"
+        await lc_eng.shutdown()
+
+        # 3) Single composite pool adapter with pool_ids + snapshot_for (onnxtools).
+        idle_calls: list[tuple[str | None, float]] = []
+
+        class CompositeAdapter:
+            def __init__(self) -> None:
+                self.loaded = {"pipeline": 1, "detector": 0, "va": 0}
+
+            async def snapshot_for(self, pid: str) -> dict:
+                return {
+                    "cap": 1,
+                    "current_size": self.loaded[pid],
+                    "builders": 0,
+                    "borrowers": 0,
+                    "waiters": 0,
+                    "cleanup_in_progress": False,
+                    "cleanup_failed": False,
+                    "gpu_resident": False,
+                    "device": "cpu" if self.loaded[pid] else None,
+                    "provider": "CPUExecutionProvider" if self.loaded[pid] else None,
+                    "active_sessions": 0,
+                }
+
+            async def snapshot(self) -> dict:
+                return await self.snapshot_for("pipeline")
+
+            async def unload_all(self, *, reason: str, force_cleanup: bool) -> int:
+                total = sum(self.loaded.values())
+                for k in self.loaded:
+                    self.loaded[k] = 0
+                return total
+
+            async def unload_idle(
+                self, *, idle_before: float, pool_id: str | None = None
+            ) -> int:
+                idle_calls.append((pool_id, idle_before))
+                if pool_id is not None and self.loaded[pool_id]:
+                    self.loaded[pool_id] = 0
+                    return 1
+                return 0
+
+            async def shutdown(self) -> None:
+                await self.unload_all(reason="shutdown", force_cleanup=True)
+
+        lc_comp = ManagedGpuLifecycle(
+            CompositeAdapter(),
+            pool_ids=("pipeline", "detector", "va"),
+            verify_keyring={},
+            boot_id="boot-1",
+            expected_registry_id="registry-1",
+            terminal_cpu_enabled=True,
+        )
+        comp_res = await lc_comp.residency()
+        assert list(comp_res.pools.keys()) == ["pipeline", "detector", "va"]
+        assert comp_res.pools["pipeline"].provider == "CPUExecutionProvider"
+        assert (
+            await lc_comp.try_idle_unload("pipeline", idle_before=time.monotonic() + 10)
+            == 1
+        )
+        assert idle_calls[0][0] == "pipeline"
+        await lc_comp.shutdown()
+
+    asyncio.run(scenario())
