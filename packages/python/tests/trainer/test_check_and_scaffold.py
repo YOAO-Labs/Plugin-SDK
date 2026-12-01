@@ -290,8 +290,7 @@ class BuggyTrainer:
             real_result = output_dir / "real-result.json"
             atomic_write_json(real_result, receipt)
             os.symlink(real_result, output_dir / "result.json")
-            return 0  # type: ignore[return-value]
-        atomic_write_json(output_dir / "result.json", receipt)
+            raise SystemExit(0)
         return receipt
 
     def preview(self, spec: PreviewSpecV1, output_dir: Path, *, spec_path: Path | None = None) -> PreviewReportV1:
@@ -374,6 +373,7 @@ def test_scaffold_example_passes_full_contract_check_and_own_tests(tmp_path: Pat
     assert "\nimport json\n" not in demo_src
     assert "atomic_write_bytes(weights_path," in demo_src
     assert "atomic_write_bytes(out_img," in demo_src
+    assert 'atomic_write_json(output_dir / "result.json"' not in demo_src
 
     with pytest.raises(FileExistsError):
         init_trainer_example(project_dir)

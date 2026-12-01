@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+import copy
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any
@@ -178,6 +180,13 @@ def _declares_member_identities(manifest: Any) -> bool:
     )
 
 
+class MembershipPhase(str, Enum):
+    """Lifecycle phase for InputMembership observation and sealing."""
+
+    OBSERVING = "observing"
+    COMPLETED = "completed"
+
+
 @dataclass(frozen=True)
 class InputMembershipResult:
     path: Path
@@ -207,15 +216,18 @@ class InputMembership:
         self.run_id = str(run_id)
         self.attempt_id = str(attempt_id)
         self.config_digest = str(config_digest)
-        self.dataset_snapshot_digest = (
-            str(dataset_snapshot_digest) if dataset_snapshot_digest is not None else None
-        )
+        self.dataset_snapshot_digest = dataset_snapshot_digest
         self.dataset_id = dataset_id
         self.dataset_sha256 = dataset_sha256
         self.require_identities = bool(require_identities)
         self.has_identities = (
             True if self.require_identities else _declares_member_identities(manifest)
         )
+        self._phase = MembershipPhase.OBSERVING
+        self._resolved_dataset_id: str | None = None
+        self._resolved_dataset_sha256: str | None = None
+        self._completed_path: Path | None = None
+        self._completed_proof: dict[str, Any] | None = None
         self.members: dict[str, Any] = {}
         self.contract: dict[str, Any] | None = None
         self.records: dict[str, dict[str, Any]] = {}
@@ -240,6 +252,9 @@ class InputMembership:
                     ]
                     for split in SPLITS
                 }
+                self._resolved_dataset_id, self._resolved_dataset_sha256 = (
+                    self._resolve_identity_fields()
+                )
             else:
                 if not isinstance(manifest, dict):
                     raise ValueError("Invalid frozen input manifest")
@@ -269,8 +284,14 @@ class InputMembership:
                 if not all(by_split.values()):
                     raise ValueError("Frozen training and validation members are required")
                 self.expected_paths = by_split
+        except InputMismatchError:
+            raise
         except (ValueError, KeyError, TypeError) as exc:
             raise InputMismatchError(str(exc)) from exc
+
+    @property
+    def phase(self) -> MembershipPhase:
+        return self._phase
 
     def _normalize_paths(self, native_paths: Any) -> list[str]:
         if not isinstance(native_paths, (list, tuple)):
@@ -294,6 +315,10 @@ class InputMembership:
         return paths
 
     def observe(self, split: str, native_paths: Any) -> None:
+        if self._phase is MembershipPhase.COMPLETED:
+            raise InputMismatchError(
+                "Cannot observe native inputs after InputMembership is completed"
+            )
         try:
             if split not in SPLITS:
                 raise ValueError(f"Unknown dataset split: {split!r}")
@@ -311,52 +336,88 @@ class InputMembership:
             raise InputMismatchError(str(exc)) from exc
 
     def _resolve_identity_fields(self) -> tuple[str, str]:
-        dataset_id = self.dataset_id or self.manifest.get("dataset_id")
-        if not _is_uuid(dataset_id):
-            if isinstance(self.dataset_id, str) and self.dataset_id:
-                dataset_id = self.dataset_id
-            elif self.dataset_snapshot_digest:
-                dataset_id = self.dataset_snapshot_digest
-        dataset_sha256 = self.dataset_sha256 or self.manifest.get("dataset_sha256")
-        if not _is_sha256(dataset_sha256):
-            if isinstance(self.dataset_sha256, str) and self.dataset_sha256:
-                dataset_sha256 = self.dataset_sha256
-            elif self.dataset_snapshot_digest:
-                dataset_sha256 = self.dataset_snapshot_digest
-        if (
-            not isinstance(dataset_id, str)
-            or not dataset_id
-            or not isinstance(dataset_sha256, str)
-            or not dataset_sha256
-        ):
-            raise InputMismatchError(
-                "dataset_id and dataset_sha256 are required to emit input-membership.json"
-            )
-        return dataset_id, dataset_sha256
+        if self.dataset_id is not None:
+            if not (_is_uuid(self.dataset_id) or _is_sha256(self.dataset_id)):
+                raise InputMismatchError(
+                    "dataset_id must be a canonical UUID or 64-char lowercase hex digest"
+                )
+            resolved_id = self.dataset_id
+        else:
+            manifest_id = self.manifest.get("dataset_id")
+            if manifest_id is not None:
+                if not (_is_uuid(manifest_id) or _is_sha256(manifest_id)):
+                    raise InputMismatchError(
+                        "manifest dataset_id must be a canonical UUID or 64-char lowercase hex digest"
+                    )
+                resolved_id = manifest_id
+            elif _is_sha256(self.dataset_snapshot_digest):
+                assert isinstance(self.dataset_snapshot_digest, str)
+                resolved_id = self.dataset_snapshot_digest
+            else:
+                raise InputMismatchError(
+                    "dataset_id must be a canonical UUID or 64-char lowercase hex digest"
+                )
+
+        if self.dataset_sha256 is not None:
+            if not _is_sha256(self.dataset_sha256):
+                raise InputMismatchError(
+                    "dataset_sha256 must be a 64-char lowercase hex SHA-256"
+                )
+            resolved_sha256 = self.dataset_sha256
+        else:
+            manifest_sha = self.manifest.get("dataset_sha256")
+            if manifest_sha is not None:
+                if not _is_sha256(manifest_sha):
+                    raise InputMismatchError(
+                        "manifest dataset_sha256 must be a 64-char lowercase hex SHA-256"
+                    )
+                resolved_sha256 = manifest_sha
+            elif _is_sha256(self.dataset_snapshot_digest):
+                assert isinstance(self.dataset_snapshot_digest, str)
+                resolved_sha256 = self.dataset_snapshot_digest
+            else:
+                raise InputMismatchError(
+                    "dataset_sha256 must be a 64-char lowercase hex SHA-256"
+                )
+
+        return resolved_id, resolved_sha256
 
     def complete(self) -> InputMembershipResult | None:
+        if self._phase is MembershipPhase.COMPLETED:
+            if not self.has_identities:
+                return None
+            assert self._completed_path is not None and self._completed_proof is not None
+            return InputMembershipResult(
+                path=self._completed_path,
+                proof=copy.deepcopy(self._completed_proof),
+            )
         if set(self.members) != set(SPLITS):
             raise InputMismatchError("Native input observation is incomplete")
         if not self.has_identities:
+            self._phase = MembershipPhase.COMPLETED
             return None
-        members_digest = canonical_json_digest(self.members)
+        members_copy = copy.deepcopy(self.members)
+        members_digest = canonical_json_digest(members_copy)
         if self.contract is None or members_digest != self.contract["members_digest"]:
             raise InputMismatchError("Observed members differ from frozen contract")
-        dataset_id, dataset_sha256 = self._resolve_identity_fields()
+        assert self._resolved_dataset_id is not None and self._resolved_dataset_sha256 is not None
         proof: dict[str, Any] = {
             "schema": 1,
             "policy_digest": POLICY_DIGEST,
             "run_id": self.run_id,
             "attempt_id": self.attempt_id,
             "config_digest": self.config_digest,
-            "dataset_id": dataset_id,
-            "dataset_sha256": dataset_sha256,
+            "dataset_id": self._resolved_dataset_id,
+            "dataset_sha256": self._resolved_dataset_sha256,
             "members_digest": members_digest,
-            "members": self.members,
-            "counts": {split: len(self.members[split]) for split in SPLITS},
+            "members": members_copy,
+            "counts": {split: len(members_copy[split]) for split in SPLITS},
         }
         target = self.output / "input-membership.json"
         atomic_write_json(target, proof)
+        self._completed_path = target
+        self._completed_proof = copy.deepcopy(proof)
+        self._phase = MembershipPhase.COMPLETED
         return InputMembershipResult(path=target, proof=proof)
 
 
@@ -367,6 +428,7 @@ __all__ = [
     "SPLITS",
     "InputMembership",
     "InputMembershipResult",
+    "MembershipPhase",
     "compact_members",
     "contract_for",
     "has_member_identities",
