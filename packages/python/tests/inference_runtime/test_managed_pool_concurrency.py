@@ -10,7 +10,15 @@ from dataclasses import dataclass
 
 import pytest
 
-from yoao_plugin_sdk.inference.runtime import BuildArtifact, ManagedLruPool, ManagedPoolBusyError
+from yoao_plugin_sdk.inference.runtime import (
+    POOL_TRANSITIONS,
+    BuildArtifact,
+    BuildStage,
+    ManagedLruPool,
+    ManagedPoolBusyError,
+    PoolPhase,
+    run_blocking_until_complete,
+)
 
 
 @dataclass
@@ -324,5 +332,321 @@ def test_executor_thread_owner_is_not_a_daemon_assumption() -> None:
         await pool.warmup("model")
         await pool.shutdown()
         assert seen.is_set()
+
+    _run(scenario())
+
+
+def test_shutdown_prestart_cancelled_builder_waits_for_retirement_without_busy_spin() -> None:
+    async def scenario() -> None:
+        retire_entered = threading.Event()
+        release_retire = threading.Event()
+
+        def cleanup_attachments(_items: tuple[object, ...]) -> None:
+            retire_entered.set()
+            assert release_retire.wait(timeout=5)
+
+        pool = ManagedLruPool(
+            1,
+            lambda key: BuildArtifact(_Resource(key), (_Attachment(key),)),
+            str,
+            lambda: None,
+            cleanup_attachments=cleanup_attachments,
+        )
+        await pool.warmup("old")
+
+        prune_calls = 0
+        original_prune = pool._prune_done_builders_locked  # noqa: SLF001
+
+        def counted_prune() -> None:
+            nonlocal prune_calls
+            prune_calls += 1
+            original_prune()
+
+        pool._prune_done_builders_locked = counted_prune  # type: ignore[method-assign]  # noqa: SLF001
+
+        async with pool._lock:  # noqa: SLF001
+            builder = pool._get_or_start_builder_locked("new")  # noqa: SLF001
+            builder.cancel()
+
+        assert await asyncio.to_thread(retire_entered.wait, 5)
+        prune_before = prune_calls
+        shutdown_task = asyncio.create_task(pool.shutdown())
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+        assert pool.phase is PoolPhase.SHUTTING_DOWN
+        # Waiting on _builder_retirements avoids spinning the event loop at 100% CPU.
+        assert prune_calls - prune_before < 10
+
+        release_retire.set()
+        await asyncio.wait_for(shutdown_task, timeout=5)
+        assert pool.phase is PoolPhase.CLOSED
+
+    _run(scenario())
+
+
+def test_cache_hit_rejects_uncertain_or_quarantined_entry() -> None:
+    async def scenario() -> None:
+        resource = _Resource("model")
+        pool = ManagedLruPool(1, lambda _key: BuildArtifact(resource), str, lambda: None)
+        async with pool.borrow("model") as lease:
+            pass
+        resource.cleanup_uncertain = True
+
+        with pytest.raises(ManagedPoolBusyError):
+            async with pool.borrow("model"):
+                raise AssertionError("quarantined entry must not be borrowed")
+        assert pool.phase is PoolPhase.QUARANTINED
+
+        with pytest.raises(ManagedPoolBusyError):
+            await pool.warmup("model")
+
+        with pytest.raises(ManagedPoolBusyError):
+            async with lease._borrow_entry():  # noqa: SLF001
+                raise AssertionError("quarantined entry must not be exact-borrowed")
+
+        await pool.unload_all(reason="manual", force_cleanup=True)
+        assert pool.phase is PoolPhase.READY
+        await pool.shutdown()
+
+    _run(scenario())
+
+
+def test_cancel_while_waiting_serial_lock_does_not_poison_pool() -> None:
+    async def scenario() -> None:
+        serial_lock = asyncio.Lock()
+        builds: list[str] = []
+
+        def build(key: str) -> BuildArtifact[_Resource]:
+            builds.append(key)
+            return BuildArtifact(_Resource(key))
+
+        pool = ManagedLruPool(
+            1,
+            build,
+            str,
+            lambda: None,
+            build_serial_lock=serial_lock,
+        )
+        await serial_lock.acquire()
+        try:
+            async with pool._lock:  # noqa: SLF001
+                builder = pool._get_or_start_builder_locked("model")  # noqa: SLF001
+            await asyncio.sleep(0)
+            assert pool.build_stage("model") is BuildStage.WAITING_SERIAL_LOCK
+            builder.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await builder
+            while (await pool.snapshot())["builders"]:
+                await asyncio.sleep(0)
+        finally:
+            serial_lock.release()
+
+        snapshot = await pool.snapshot()
+        assert snapshot["cleanup_failed"] is False
+        assert snapshot["gpu_resident"] is False
+        assert pool.phase is PoolPhase.READY
+        assert builds == []
+
+        hit, _load_ms, _evicted = await pool.warmup("model")
+        assert hit is False
+        assert builds == ["model"]
+        await pool.shutdown()
+
+    _run(scenario())
+
+
+def test_cancel_during_successful_victim_eviction_does_not_poison_pool() -> None:
+    async def scenario() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        builds: list[str] = []
+
+        def cleanup_attachments(_items: tuple[object, ...]) -> None:
+            entered.set()
+            assert release.wait(timeout=5)
+
+        def build(key: str) -> BuildArtifact[_Resource]:
+            builds.append(key)
+            return BuildArtifact(_Resource(key), (_Attachment(key),))
+
+        pool = ManagedLruPool(
+            1,
+            build,
+            str,
+            lambda: None,
+            cleanup_attachments=cleanup_attachments,
+        )
+        await pool.warmup("old")
+        async with pool._lock:  # noqa: SLF001
+            builder = pool._get_or_start_builder_locked("new")  # noqa: SLF001
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert pool.build_stage("new") is BuildStage.EVICTING_VICTIM
+        builder.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await builder
+        while (await pool.snapshot())["builders"]:
+            await asyncio.sleep(0)
+
+        snapshot = await pool.snapshot()
+        assert snapshot["cleanup_failed"] is False
+        assert pool.phase is PoolPhase.READY
+        assert builds == ["old"]
+        await pool.shutdown()
+
+    _run(scenario())
+
+
+def test_partial_multi_attachment_cleanup_never_double_closes_cleaned_item() -> None:
+    async def scenario() -> None:
+        closed: list[str] = []
+        second_attempts = 0
+
+        def cleanup_attachments(items: tuple[object, ...]) -> None:
+            nonlocal second_attempts
+            for item in items:
+                assert isinstance(item, _Attachment)
+                if item.key == "second":
+                    second_attempts += 1
+                    if second_attempts == 1:
+                        raise RuntimeError("second attachment failed")
+                closed.append(item.key)
+
+        pool = ManagedLruPool(
+            1,
+            lambda key: BuildArtifact(
+                _Resource(key), (_Attachment("first"), _Attachment("second"))
+            ),
+            str,
+            lambda: None,
+            cleanup_attachments=cleanup_attachments,
+        )
+        await pool.warmup("model")
+        with pytest.raises(RuntimeError, match="second attachment failed"):
+            await pool.unload_all(reason="manual", force_cleanup=True)
+        assert pool.phase is PoolPhase.QUARANTINED
+        assert closed == ["first"]
+
+        await pool.unload_all(reason="manual", force_cleanup=True)
+        assert pool.phase is PoolPhase.READY
+        assert closed == ["first", "second"]
+        await pool.shutdown()
+
+    _run(scenario())
+
+
+def test_shutdown_rejects_borrow_and_warmup_during_and_after_close() -> None:
+    async def scenario() -> None:
+        pool = ManagedLruPool(
+            2,
+            lambda key: BuildArtifact(_Resource(key)),
+            str,
+            lambda: None,
+            provider_of=lambda _res: "CPUExecutionProvider",
+        )
+        await pool.warmup("cached")
+        assert (await pool.snapshot())["provider"] == "CPUExecutionProvider"
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_borrow() -> None:
+            async with pool.borrow("cached"):
+                entered.set()
+                await release.wait()
+
+        holder = asyncio.create_task(hold_borrow())
+        await entered.wait()
+        shutting_down = asyncio.create_task(pool.shutdown())
+        while pool.phase is not PoolPhase.SHUTTING_DOWN:
+            await asyncio.sleep(0)
+
+        for action in (
+            lambda: pool.warmup("cached"),
+            lambda: pool.warmup("new"),
+        ):
+            with pytest.raises(ManagedPoolBusyError):
+                await action()
+        with pytest.raises(ManagedPoolBusyError):
+            async with pool.borrow("cached"):
+                pass
+        with pytest.raises(ManagedPoolBusyError):
+            async with pool.borrow("new"):
+                pass
+
+        release.set()
+        await holder
+        await shutting_down
+        assert pool.phase is PoolPhase.CLOSED
+
+        with pytest.raises(ManagedPoolBusyError):
+            await pool.warmup("cached")
+        with pytest.raises(ManagedPoolBusyError):
+            async with pool.borrow("new"):
+                pass
+        with pytest.raises(ManagedPoolBusyError):
+            await pool.unload_all(reason="manual", force_cleanup=True)
+        # Idempotent second shutdown succeeds cleanly.
+        await pool.shutdown()
+
+    _run(scenario())
+
+
+def test_pool_phase_transition_matrix_rejects_all_illegal_edges() -> None:
+    async def scenario() -> None:
+        for src in PoolPhase:
+            for dst in PoolPhase:
+                pool = ManagedLruPool(1, lambda k: BuildArtifact(_Resource(k)), str, lambda: None)
+                pool._phase = src  # noqa: SLF001
+                if dst in POOL_TRANSITIONS[src]:
+                    pool._transition_phase_locked(dst)  # noqa: SLF001
+                    assert pool.phase is dst
+                else:
+                    with pytest.raises(ManagedPoolBusyError):
+                        pool._transition_phase_locked(dst)  # noqa: SLF001
+                    assert pool.phase is src
+
+    _run(scenario())
+
+
+def test_run_blocking_until_complete_shields_cancellation_and_handles_inner_cancel() -> None:
+    async def scenario() -> None:
+        assert await run_blocking_until_complete(lambda x: x + 1, 41) == 42
+
+        with pytest.raises(ValueError, match="boom"):
+            await run_blocking_until_complete(lambda: (_ for _ in ()).throw(ValueError("boom")))
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocking_work() -> str:
+            started.set()
+            assert release.wait(timeout=5)
+            finished.set()
+            return "done"
+
+        task = asyncio.create_task(run_blocking_until_complete(blocking_work))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        assert not finished.is_set()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+        # Inner future cancellation exits immediately without spinning.
+        loop = asyncio.get_running_loop()
+        cancelled_future: asyncio.Future[int] = loop.create_future()
+        cancelled_future.cancel()
+        original = loop.run_in_executor
+        loop.run_in_executor = lambda *_a, **_kw: cancelled_future  # type: ignore[method-assign]
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(run_blocking_until_complete(lambda: 1), timeout=1)
+        finally:
+            loop.run_in_executor = original  # type: ignore[method-assign]
 
     _run(scenario())

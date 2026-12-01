@@ -9,12 +9,19 @@ from dataclasses import dataclass
 import pytest
 
 from yoao_plugin_sdk.inference.runtime import (
+    MANAGER_TRANSITIONS,
+    OWNED_CLEANUP_TRANSITIONS,
+    SESSION_TRANSITIONS,
     BuildArtifact,
     ManagedLruPool,
     ManagedPoolBusyError,
+    ManagerPhase,
+    OwnedCleanupPhase,
+    SessionPhase,
     TrackerSessionLost,
     TrackerSessionManager,
 )
+from yoao_plugin_sdk.inference.runtime.tracker_sessions import _OwnedState, _Session
 
 
 @dataclass
@@ -455,6 +462,221 @@ def test_failed_open_releases_borrow_without_poisoning_pool():
                                 open_session=failed_open, close_session=unexpected_close)
         assert (await pool.snapshot())["borrowers"] == 0
         await manager.shutdown()
+        await pool.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_concurrent_call_during_slow_cleanup_after_command_error_fails_immediately():
+    async def run():
+        events = []
+        pool = make_pool(events)
+        manager = TrackerSessionManager()
+        closing, close_gate = asyncio.Event(), asyncio.Event()
+
+        async def close(resource, state):
+            closing.set()
+            await close_gate.wait()
+            events.append(("close", resource.key, state["count"]))
+
+        async def fail(_resource, _state):
+            raise ValueError("command boom")
+
+        token = await manager.start(
+            binding=("job",),
+            borrow=borrow(pool, "model"),
+            open_session=open_state,
+            close_session=close,
+        )
+        with pytest.raises(ValueError, match="command boom"):
+            await manager.call(token, ("job",), fail)
+        await closing.wait()
+        # A brand-new concurrent call during slow cleanup must fail immediately,
+        # not enqueue behind the dying session's cleanup.
+        with pytest.raises(TrackerSessionLost):
+            await asyncio.wait_for(manager.call(token, ("job",), increment), timeout=0.5)
+        close_gate.set()
+        await manager.shutdown()
+        await pool.shutdown()
+        assert events.count(("close", "model", 0)) == 1
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_historical_cleanup_failure_does_not_poison_future_empty_or_healthy_expire():
+    async def run():
+        events = []
+        bad_pool = make_pool(events)
+        good_pool = make_pool(events)
+        manager = TrackerSessionManager(ttl_seconds=0)
+
+        async def bad_close(_resource, _state):
+            raise RuntimeError("session A cleanup failed")
+
+        async def good_close(resource, state):
+            events.append(("good-close", resource.key, state["count"]))
+
+        bad_token = await manager.start(
+            binding=("bad",),
+            borrow=borrow(bad_pool, "bad-model"),
+            open_session=open_state,
+            close_session=bad_close,
+        )
+        with pytest.raises(RuntimeError, match="session A cleanup failed"):
+            await manager.close(bad_token, ("bad",))
+
+        # Subsequent empty expire() must return 0 instead of re-raising historical failure.
+        assert await manager.expire() == 0
+
+        # Subsequent healthy session can still be created and expired cleanly.
+        good_token = await manager.start(
+            binding=("good",),
+            borrow=borrow(good_pool, "good-model"),
+            open_session=open_state,
+            close_session=good_close,
+        )
+        assert await manager.call(good_token, ("good",), increment) == 1
+        assert await manager.expire() == 1
+        assert events.count(("good-close", "good-model", 1)) == 1
+        assert await manager.expire() == 0
+        await manager.shutdown()
+        await good_pool.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_start_racing_with_shutdown_never_returns_dead_token():
+    async def run():
+        events = []
+        pool = make_pool(events)
+        manager = TrackerSessionManager()
+        opening, open_gate = asyncio.Event(), asyncio.Event()
+
+        async def slow_open(resource):
+            opening.set()
+            await open_gate.wait()
+            return await open_state(resource)
+
+        async def close(resource, state):
+            events.append(("close", resource.key, state["count"]))
+
+        start_task = asyncio.create_task(
+            manager.start(
+                binding=("job",),
+                borrow=borrow(pool, "model"),
+                open_session=slow_open,
+                close_session=close,
+            )
+        )
+        await opening.wait()
+        shutdown_task = asyncio.create_task(manager.shutdown())
+        await asyncio.sleep(0)
+        assert manager.phase is ManagerPhase.SHUTTING_DOWN
+        open_gate.set()
+
+        with pytest.raises(TrackerSessionLost):
+            await start_task
+        await shutdown_task
+        assert manager.phase is ManagerPhase.CLOSED
+        assert events.count(("close", "model", 0)) == 1
+
+        # New sessions after shutdown are rejected immediately.
+        with pytest.raises(TrackerSessionLost):
+            await manager.start(
+                binding=("job",),
+                borrow=borrow(pool, "model"),
+                open_session=open_state,
+                close_session=close,
+            )
+        await pool.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_independent_expiry_loop_reclaims_sessions_without_idle_unload():
+    async def run():
+        events = []
+        pool = make_pool(events)
+        manager = TrackerSessionManager(ttl_seconds=0.04)
+        closed = asyncio.Event()
+
+        async def close(resource, state):
+            events.append(("close", resource.key, state["count"]))
+            closed.set()
+
+        await manager.start(
+            binding=("job",),
+            borrow=borrow(pool, "model"),
+            open_session=open_state,
+            close_session=close,
+        )
+        assert manager.active_count == 1
+        loop_task = manager.start_expiry_loop(interval_seconds=0.02)
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        assert manager.active_count == 0
+        assert events.count(("close", "model", 0)) == 1
+        await manager.shutdown()
+        assert loop_task.done()
+        await pool.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_tracker_session_state_transition_matrices_reject_illegal_edges():
+    async def run():
+        # ManagerPhase matrix
+        for src in ManagerPhase:
+            for dst in ManagerPhase:
+                mgr = TrackerSessionManager()
+                mgr._phase = src  # noqa: SLF001
+                if dst in MANAGER_TRANSITIONS[src]:
+                    mgr._transition_manager(dst)  # noqa: SLF001
+                    assert mgr.phase is dst
+                else:
+                    with pytest.raises(RuntimeError):
+                        mgr._transition_manager(dst)  # noqa: SLF001
+                    assert mgr.phase is src
+
+        # SessionPhase matrix
+        dummy_task = asyncio.create_task(asyncio.sleep(0))
+        await dummy_task
+        for src in SessionPhase:
+            for dst in SessionPhase:
+                session = _Session(
+                    binding=("b",),
+                    queue=asyncio.Queue(),
+                    task=dummy_task,
+                    last_used_at=0.0,
+                    phase=src,
+                )
+                if dst in SESSION_TRANSITIONS[src]:
+                    session.transition(dst)
+                    assert session.phase is dst
+                else:
+                    with pytest.raises(RuntimeError):
+                        session.transition(dst)
+                    assert session.phase is src
+
+        # OwnedCleanupPhase matrix
+        pool = make_pool([])
+        async with pool.borrow("model") as lease:
+            for src in OwnedCleanupPhase:
+                for dst in OwnedCleanupPhase:
+                    owned = _OwnedState(
+                        lease,
+                        lease.resource,
+                        {},
+                        lambda _r, _s: asyncio.sleep(0),
+                        lambda: None,
+                    )
+                    owned._phase = src  # noqa: SLF001
+                    if dst in OWNED_CLEANUP_TRANSITIONS[src]:
+                        owned._transition_phase(dst)  # noqa: SLF001
+                        assert owned.phase is dst
+                    else:
+                        with pytest.raises(RuntimeError):
+                            owned._transition_phase(dst)  # noqa: SLF001
+                        assert owned.phase is src
         await pool.shutdown()
 
     asyncio.run(asyncio.wait_for(run(), 10))
