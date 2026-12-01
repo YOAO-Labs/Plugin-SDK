@@ -60,11 +60,22 @@ def test_cpu_terminal_path_bypasses_only_routing_not_bearer(monkeypatch):
 
 
 def test_gpu_terminal_path_requires_bearer_and_gpu_signature_with_routing_bound(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     monkeypatch.setenv("ROUTE_CONTROL_TOKEN", ROUTE_TOKEN)
     monkeypatch.delenv("AAP_ROUTE_CONTROL_TOKEN", raising=False)
     registry = str(uuid4())
-    config = DetectionConfig(token=TOKEN, device="cuda:0", physical_gpu_uuid="GPU-123",
-                             catalog={"t": {}}, default_model="t", expected_registry_id=registry)
+    key = Ed25519PrivateKey.generate()
+    config = DetectionConfig(
+        token=TOKEN,
+        device="cuda:0",
+        physical_gpu_uuid="GPU-123",
+        catalog={"t": {}},
+        default_model="t",
+        expected_registry_id=registry,
+        expected_gpu_resource_id="local/GPU-123",
+        verify_keyring={"local": key.public_key()},
+    )
     with TestClient(create_detection_app(Provider(), config)) as client:
         bind_route(client, registry)
         path = "/lifecycle/terminal-drain-signed"

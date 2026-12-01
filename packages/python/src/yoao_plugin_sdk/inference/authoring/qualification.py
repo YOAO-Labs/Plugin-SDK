@@ -25,6 +25,8 @@ from yoao_protocol_v2.lifecycle import (
     sign_admission_token,
 )
 
+from yoao_plugin_sdk._process_group import _ManagedProcessGroup
+
 from .check import _data_url, check_http, load_fixtures
 from .child_environment import isolated_provider_environment
 
@@ -171,10 +173,11 @@ def qualify_local(fixtures: Path, device: str, gpu_uuid: str, asset_dir: Path, r
     with tempfile.TemporaryDirectory(prefix="yoao-plugin-check-") as tmp:
         root = Path(tmp)
         native_path = root / "native.json"
+        probe_environment = isolated_provider_environment(os.environ)
         command = [executable, "probe", "--device", device, "--gpu-uuid", gpu_uuid,
                    "--asset-dir", str(asset_dir), "--multi-image", str(paths["multi"]),
                    "--empty-image", str(paths["empty"]), "--output", str(native_path)]
-        probe = subprocess.run(command, check=False, timeout=900)
+        probe = subprocess.run(command, check=False, timeout=900, env=probe_environment)
         if not native_path.is_file():
             raise ValueError(f"native GPU probe exited {probe.returncode} without a report; inspect probe diagnostics")
         native = json.loads(native_path.read_text(encoding="utf-8"))
@@ -199,11 +202,13 @@ def qualify_local(fixtures: Path, device: str, gpu_uuid: str, asset_dir: Path, r
         with (root / "server.log").open("w+") as log:
             environment = isolated_provider_environment(os.environ)
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=environment)
+            group = _ManagedProcessGroup(process, new_session=True)
             try:
                 deadline = time.monotonic() + 60
                 with httpx.Client(timeout=2, trust_env=False) as client:
                     while time.monotonic() < deadline:
                         if process.poll() is not None:
+                            group.mark_reaped()
                             log.seek(0)
                             raise ValueError("isolated plugin server exited: " + log.read()[-4000:])
                         try:
@@ -217,12 +222,7 @@ def qualify_local(fixtures: Path, device: str, gpu_uuid: str, asset_dir: Path, r
                 http = check_http(url, token, fixtures)
                 cancellation = asyncio.run(_lifecycle(url, token, key, registry, resource, paths["multi"]))
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                group.terminate_and_reap(grace_timeout=30.0)
         report = {"mode": "local-isolated", "device": device, "gpu_uuid": gpu_uuid,
                   "native": native, "http": http, "cancellation_drain": cancellation,
                   "platform_managed_qualified": False}

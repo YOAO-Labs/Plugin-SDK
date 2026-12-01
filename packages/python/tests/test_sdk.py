@@ -697,7 +697,7 @@ def test_trainer_protocol_negative_invariants(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         write_event_jsonl(
             tmp_path / "never-created" / "events.jsonl",
-            TrainEventV1(seq=1, kind="epoch", metrics={"loss": float("nan")}),
+            TrainEventV1(seq=1, kind="epoch", epoch=1, metrics={"loss": float("nan")}),
         )
     assert not (tmp_path / "never-created").exists()
 
@@ -865,3 +865,64 @@ def test_trainer_package_preserves_exports_and_has_zero_ml_imports() -> None:
     )
     out = subprocess.check_output([sys.executable, "-c", probe], text=True)
     assert json.loads(out) == []
+
+
+def test_deliver_result_and_train_event_validators_enforce_status_and_kind_invariants() -> None:
+    # DeliverResult valid variants
+    delivered = DeliverResult(status="delivered", provider_message_id="msg-1")
+    assert set(delivered.model_dump().keys()) == {
+        "status",
+        "provider_message_id",
+        "reason",
+        "retry_after_seconds",
+    }
+    assert DeliverResult(status="delivered").provider_message_id is None
+    assert DeliverResult(status="retryable", reason="rate limited", retry_after_seconds=30).retry_after_seconds == 30
+    assert DeliverResult(status="permanent", reason="invalid recipient").retry_after_seconds is None
+
+    # DeliverResult illegal combinations
+    for bad_deliver in (
+        {"status": "delivered", "reason": "should not exist"},
+        {"status": "delivered", "retry_after_seconds": 10},
+        {"status": "delivered", "provider_message_id": "   "},
+        {"status": "retryable"},
+        {"status": "retryable", "reason": "   "},
+        {"status": "retryable", "reason": "err", "provider_message_id": "msg-1"},
+        {"status": "permanent"},
+        {"status": "permanent", "reason": "err", "provider_message_id": "msg-1"},
+        {"status": "permanent", "reason": "err", "retry_after_seconds": 30},
+    ):
+        with pytest.raises(ValidationError):
+            DeliverResult.model_validate(bad_deliver)
+
+    # TrainEventV1 kind-coupled invariants (and zero extra serialized fields)
+    valid_events = [
+        TrainEventV1(seq=1, kind="phase", phase="preparing"),
+        TrainEventV1(seq=2, kind="epoch", epoch=1, total_epochs=5),
+        TrainEventV1(seq=3, kind="progress", progress=0.5),
+        TrainEventV1(seq=4, kind="checkpoint", epoch=1, detail={"filename": "checkpoint-0001.pt"}),
+        TrainEventV1(seq=5, kind="warning", detail={"message": "slow io"}),
+    ]
+    expected_event_keys = {
+        "seq",
+        "kind",
+        "phase",
+        "epoch",
+        "total_epochs",
+        "progress",
+        "metrics",
+        "detail",
+    }
+    for ev in valid_events:
+        assert set(ev.model_dump().keys()) == expected_event_keys
+
+    for bad_event in (
+        {"seq": 1, "kind": "phase"},
+        {"seq": 1, "kind": "epoch"},
+        {"seq": 1, "kind": "progress"},
+        {"seq": 1, "kind": "checkpoint"},
+        {"seq": 1, "kind": "warning"},
+        {"seq": 1, "kind": "warning", "detail": {}},
+    ):
+        with pytest.raises(ValidationError):
+            TrainEventV1.model_validate(bad_event)

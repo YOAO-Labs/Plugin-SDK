@@ -2,12 +2,16 @@
 
 from yoao_plugin_sdk.inference.runtime.config import deployment_verified_flag
 from yoao_plugin_sdk.inference.runtime.device import (
+    DeviceState,
+    DeviceStatus,
     DeviceUnavailableError,
+    device_state,
     effective_device,
     effective_device_value,
     is_device_error,
     latch_cpu,
     require_gpu_device,
+    reset_device_state,
 )
 from yoao_plugin_sdk.inference.runtime.gpu import (
     free_gpu_memory,
@@ -43,6 +47,11 @@ from yoao_plugin_sdk.inference.runtime.lifecycle_evidence import (
 from yoao_plugin_sdk.inference.runtime.lifecycle_validation import (
     exercise_lifecycle_fault_matrix,
 )
+from yoao_plugin_sdk.inference.runtime.managed_models import (
+    InstallProbe,
+    ManagedModelStore,
+    VersionProbe,
+)
 from yoao_plugin_sdk.inference.runtime.managed_pool import (
     BUILD_STAGE_TRANSITIONS,
     POOL_TRANSITIONS,
@@ -54,6 +63,12 @@ from yoao_plugin_sdk.inference.runtime.managed_pool import (
     PoolPhase,
     ResourceLease,
     run_blocking_until_complete,
+)
+from yoao_plugin_sdk.inference.runtime.perf_hud import (
+    COLLECTOR_TRANSITIONS,
+    CollectorState,
+    NvmlPerfHudCollector,
+    PerfHudSample,
 )
 from yoao_plugin_sdk.inference.runtime.tracker_sessions import (
     MANAGER_TRANSITIONS,
@@ -71,12 +86,17 @@ __all__ = [
     "BUILD_STAGE_TRANSITIONS",
     "BuildArtifact",
     "BuildStage",
+    "COLLECTOR_TRANSITIONS",
     "Closed",
+    "CollectorState",
+    "DeviceState",
+    "DeviceStatus",
     "DeviceUnavailableError",
     "EnforceDraining",
     "EnforceIdle",
     "EnforceOpen",
     "EnforceUnloading",
+    "InstallProbe",
     "LIFECYCLE_TRANSITIONS",
     "LegacyCleaning",
     "LegacyIdle",
@@ -86,11 +106,14 @@ __all__ = [
     "ManagedBuildTimeout",
     "ManagedGpuLifecycle",
     "ManagedLruPool",
+    "ManagedModelStore",
     "ManagedPoolBusyError",
     "ManagerPhase",
+    "NvmlPerfHudCollector",
     "OWNED_CLEANUP_TRANSITIONS",
     "OwnedCleanupPhase",
     "POOL_TRANSITIONS",
+    "PerfHudSample",
     "PoolPhase",
     "ResourceLease",
     "SESSION_TRANSITIONS",
@@ -103,10 +126,12 @@ __all__ = [
     "TrackerSessionLost",
     "TrackerSessionManager",
     "Unknown",
+    "VersionProbe",
     "WorkloadOperation",
     "artifact_evidence",
     "build_managed_lifecycle_evidence",
     "deployment_verified_flag",
+    "device_state",
     "effective_device",
     "effective_device_value",
     "exercise_lifecycle_fault_matrix",
@@ -117,6 +142,7 @@ __all__ = [
     "latch_cpu",
     "physical_gpu_identity",
     "require_gpu_device",
+    "reset_device_state",
     "run_blocking_until_complete",
     "validate_single_gpu_device_set",
     "versions_payload",

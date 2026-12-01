@@ -19,10 +19,14 @@ SUPPORTED_CAPABILITIES = INFERENCE_CAPABILITIES
 
 _AUTHORING_EXPORTS = frozenset(
     {
+        "CpuStandaloneMode",
+        "DeploymentMode",
         "Detection",
         "DetectionConfig",
         "DetectionModel",
         "DetectionProvider",
+        "GpuLocalDevMode",
+        "GpuManagedMode",
         "create_detection_app",
         "load_manifest",
     }
@@ -54,10 +58,14 @@ __all__ = [
     "InferenceManagedModelCompatibilityV1",
     "InferenceModelCapabilityV1",
     "InferencePoolTopologyV1",
+    "CpuStandaloneMode",
+    "DeploymentMode",
     "Detection",
     "DetectionConfig",
     "DetectionModel",
     "DetectionProvider",
+    "GpuLocalDevMode",
+    "GpuManagedMode",
     "create_detection_app",
     "load_manifest",
 ]

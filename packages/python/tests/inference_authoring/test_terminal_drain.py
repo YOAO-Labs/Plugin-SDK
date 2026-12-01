@@ -145,6 +145,7 @@ def test_cuda_cannot_use_bearer_only_cpu_terminal_drain():
         catalog={"t": {}},
         default_model="t",
         expected_registry_id=str(uuid4()),
+        allow_legacy_workloads=True,
     )
     with TestClient(
         create_detection_app(Provider(), config),
@@ -169,7 +170,10 @@ def test_cuda_cannot_use_bearer_only_cpu_terminal_drain():
 
 
 def test_unqualified_bound_cuda_advertises_only_signed_terminal_control():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     registry = str(uuid4())
+    key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
         token=TOKEN,
         device="cuda:0",
@@ -178,6 +182,7 @@ def test_unqualified_bound_cuda_advertises_only_signed_terminal_control():
         default_model="t",
         expected_registry_id=registry,
         expected_gpu_resource_id="local/GPU-123",
+        verify_keyring={"local": key.public_key()},
         evictable_verified=False,
     )
     with TestClient(

@@ -604,3 +604,223 @@ def test_check_trainer_plugin_kills_grandchildren_on_timeout_and_cancel(tmp_path
     assert rep_cancel.checks["cancel"].passed is False
     assert pid_file_cancel.is_file()
     _assert_pid_dead(int(pid_file_cancel.read_text(encoding="utf-8").strip()))
+
+
+def test_cancel_check_handles_large_stdout_without_pipe_deadlock(tmp_path: Path) -> None:
+    """SDK-ISM-10: >128KB stdout/stderr in _check_cancel never deadlocks on undrained pipes."""
+    script = tmp_path / "noisy_trainer.py"
+    script.write_text(
+        '''from __future__ import annotations
+from pathlib import Path
+import sys
+import time
+
+from yoao_plugin_sdk.trainer import (
+    POLICY_DIGEST,
+    TRAINER_PROTOCOL_VERSION,
+    EventEmitter,
+    ServingCompatibilityV1,
+    TrainerArchitectureV1,
+    TrainerCapabilitiesV1,
+    TrainReceiptV1,
+    TrainSpecV1,
+    ValidateConfigResultV1,
+    ValidationIssueV1,
+    canonical_json_digest,
+    run_trainer_cli,
+)
+
+SCHEMA_ID = "noisy-1"
+SCHEMA_DIGEST = canonical_json_digest({"schema": SCHEMA_ID})
+
+
+class NoisyTrainer:
+    def describe(self) -> TrainerCapabilitiesV1:
+        return TrainerCapabilitiesV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            framework_id="noisy",
+            framework_version="0.1.0",
+            supported_tasks=["detect"],
+            supported_dataset_contracts=["ultralytics-bbox-1"],
+            architectures=[
+                TrainerArchitectureV1(id="noisy-n", family="noisy", tasks=["detect"])
+            ],
+            serving_compatibility=[ServingCompatibilityV1(framework="noisy", format=None)],
+        )
+
+    def validate_config(self, payload):
+        if payload.get("task") != "detect":
+            return ValidateConfigResultV1(
+                protocol_version=TRAINER_PROTOCOL_VERSION,
+                valid=False,
+                issues=[ValidationIssueV1(code="invalid", message="bad task")],
+            )
+        return ValidateConfigResultV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            valid=True,
+            schema_id=SCHEMA_ID,
+            schema_digest=SCHEMA_DIGEST,
+        )
+
+    def train(self, spec: TrainSpecV1, output_dir: Path, *, spec_path: Path | None = None) -> TrainReceiptV1:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        # Emit >160KB to stdout and stderr before writing events.jsonl.
+        sys.stdout.write("A" * (160 * 1024) + "\\n")
+        sys.stdout.flush()
+        sys.stderr.write("B" * (160 * 1024) + "\\n")
+        sys.stderr.flush()
+        emitter = EventEmitter(output_dir)
+        emitter.phase("preparing")
+        epochs = int(spec.parameters.get("epochs", 2))
+        for ep in range(1, epochs + 1):
+            time.sleep(0.05)
+            emitter.epoch(epoch=ep, total_epochs=epochs, metrics={"loss": 0.1})
+        return TrainReceiptV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            status="succeeded",
+            artifacts=[],
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_trainer_cli(NoisyTrainer(), prog="noisy", description="noisy"))
+''',
+        encoding="utf-8",
+    )
+
+    started = time.monotonic()
+    report = check_trainer_plugin([sys.executable, str(script)], timeout_seconds=15.0)
+    elapsed = time.monotonic() - started
+    assert report.passed is True, report.model_dump()
+    assert report.checks["cancel"].passed is True
+    # Pipe deadlock would stall until signal_wait_limit (~7.5s); file logs finish quickly.
+    assert elapsed < 5.0
+
+
+def test_describe_and_manifest_failures_block_downstream_checks(tmp_path: Path) -> None:
+    """SDK-ISM-10: CheckStatus.BLOCKED gates downstream checks on non-canonical describe or bad manifest."""
+    from yoao_plugin_sdk.trainer.check import CheckResultV1, CheckStatus
+
+    marker = tmp_path / "downstream-called.txt"
+    non_canonical = tmp_path / "non_canonical_trainer.py"
+    non_canonical.write_text(
+        f'''from __future__ import annotations
+import json
+from pathlib import Path
+import sys
+
+if sys.argv[1] == "describe":
+    payload = {{
+        "protocol_version": "yoao-trainer/v1",
+        "framework_id": "nc",
+        "framework_version": "0.1.0",
+        "supported_tasks": ["detect"],
+        "supported_dataset_contracts": ["ultralytics-bbox-1"],
+        "architectures": [{{"id": "nc-n", "family": "nc", "tasks": ["detect"]}}],
+    }}
+    # Intentionally pretty-printed (non-canonical JSON).
+    print(json.dumps(payload, indent=2))
+    raise SystemExit(0)
+
+Path({str(marker)!r}).write_text("ran", encoding="utf-8")
+raise SystemExit(0)
+''',
+        encoding="utf-8",
+    )
+
+    rep = check_trainer_plugin(
+        [sys.executable, str(non_canonical)], check_preview=True
+    )
+    assert rep.passed is False
+    assert rep.checks["describe"].status is CheckStatus.FAILED
+    assert rep.checks["describe"].passed is False
+    assert not marker.exists()
+    for name in ("validate_config", "train", "input_membership", "cancel", "preview"):
+        entry = rep.checks[name]
+        assert entry.status is CheckStatus.BLOCKED
+        assert entry.blocked is True
+        assert entry.passed is False
+        assert entry.skipped is False
+
+    # CheckResultV1 read-only properties and JSON round-trip.
+    dumped = rep.checks["validate_config"].model_dump(mode="json")
+    assert dumped["status"] == "blocked"
+    assert dumped["blocked"] is True
+    assert dumped["passed"] is False
+    assert CheckResultV1.model_validate(dumped) == rep.checks["validate_config"]
+    with pytest.raises(AttributeError):
+        rep.checks["validate_config"].passed = True  # type: ignore[misc]
+
+    # Bad manifest (wrong extension_point) blocks describe and all downstream checks.
+    bad_manifest = tmp_path / "theme-manifest.json"
+    bad_manifest.write_text(
+        json.dumps(
+            {
+                "manifest_schema": "yoao-extension-manifest/v1",
+                "extension_point": "theme",
+                "plugin_id": "demo.theme",
+                "version": "1.0.0",
+                "publisher": "Test",
+                "license": "MIT",
+                "protocol_version": "yoao-theme/v1",
+                "capabilities": ["dark"],
+                "extension": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_manifest = check_trainer_plugin(
+        [sys.executable, str(non_canonical)],
+        manifest_path=bad_manifest,
+        check_preview=True,
+    )
+    assert rep_manifest.passed is False
+    assert rep_manifest.checks["manifest"].status is CheckStatus.FAILED
+    for name in ("describe", "validate_config", "train", "input_membership", "cancel", "preview"):
+        assert rep_manifest.checks[name].status is CheckStatus.BLOCKED
+
+
+def test_managed_process_group_never_killpgs_after_reap_and_bounds_reap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK-ISM-10: _ManagedProcessGroup forbids os.killpg after poll() is not None."""
+    from yoao_plugin_sdk._process_group import _ManagedProcessGroup, _ProcessGroupState
+
+    killpg_calls: list[tuple[int, int]] = []
+    if hasattr(os, "killpg"):
+        monkeypatch.setattr(
+            os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig))
+        )
+
+    class _ExitedProc:
+        pid = 424242
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return 0
+
+    group = _ManagedProcessGroup(_ExitedProc())  # type: ignore[arg-type]
+    assert group.state is _ProcessGroupState.REAPED
+    assert group.terminate() is False
+    assert group.kill() is False
+    group.cleanup()
+    assert killpg_calls == []
+
+    # Hard timeout in reap() never hangs even if wait() keeps raising TimeoutExpired.
+    class _StuckProc:
+        pid = 999999
+        returncode = None
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="stuck", timeout=timeout or 0.01)
+
+    stuck = _ManagedProcessGroup(_StuckProc(), reap_timeout=0.01)  # type: ignore[arg-type]
+    assert stuck.reap(timeout=0.01) is None
+    assert stuck.state is _ProcessGroupState.RUNNING

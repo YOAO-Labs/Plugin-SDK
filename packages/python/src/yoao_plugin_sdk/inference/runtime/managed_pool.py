@@ -275,6 +275,7 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
         ] = {}
         self._shutdown_task: asyncio.Task[None] | None = None
         self._builder_retirements: set[asyncio.Task[None]] = set()
+        self._key_retirements: dict[KeyT, set[asyncio.Task[None]]] = {}
 
         self._lock = asyncio.Lock()
         self._build_serial_lock = build_serial_lock or asyncio.Lock()
@@ -656,10 +657,25 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
             self._transition_build_stage_locked(key, BuildStage.RETIRING)
         retirement = asyncio.create_task(self._retire_builder(key, task))
         self._builder_retirements.add(retirement)
-        retirement.add_done_callback(self._builder_retirement_completed)
+        self._key_retirements.setdefault(key, set()).add(retirement)
+        retirement.add_done_callback(
+            lambda completed, retirement_key=key: self._builder_retirement_completed(
+                retirement_key,
+                completed,
+            )
+        )
 
-    def _builder_retirement_completed(self, task: asyncio.Task[None]) -> None:
+    def _builder_retirement_completed(
+        self,
+        key: KeyT,
+        task: asyncio.Task[None],
+    ) -> None:
         self._builder_retirements.discard(task)
+        key_tasks = self._key_retirements.get(key)
+        if key_tasks is not None:
+            key_tasks.discard(task)
+            if not key_tasks:
+                self._key_retirements.pop(key, None)
         self._consume_task_result(task)
 
     async def _retire_builder(
@@ -725,6 +741,17 @@ class ManagedLruPool(Generic[KeyT, ResourceT]):
     def builder_for_now(self, key: KeyT) -> asyncio.Task[_BuildResult] | None:
         builder = self._builders.get(key)
         return builder if builder is not None and not builder.done() else None
+
+    def pending_builder_futures_now(self, key: KeyT) -> tuple[asyncio.Task[Any], ...]:
+        """Return active builder and retirement tasks for ``key`` without awaiting locks."""
+        pending: list[asyncio.Task[Any]] = []
+        builder = self._builders.get(key)
+        if builder is not None and not builder.done():
+            pending.append(builder)
+        for retirement in self._key_retirements.get(key, ()):
+            if not retirement.done():
+                pending.append(retirement)
+        return tuple(pending)
 
     async def _drop_waiter(self, key: KeyT) -> None:
         async with self._lock:

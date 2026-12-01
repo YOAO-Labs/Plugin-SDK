@@ -109,9 +109,13 @@ export interface InferenceExtensionV1 {
   managed_model_compatibility?: InferenceManagedModelCompatibilityV1[];
 }
 
-export interface ExtensionManifestV1 {
+export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";
+export type NotificationChannelCapability = "deliver" | "verify_address";
+export type FormatAdapterCapability = "import" | "export";
+export type ThemeCapability = "light" | "dark";
+
+export interface ExtensionManifestBaseV1 {
   manifest_schema: "yoao-extension-manifest/v1";
-  extension_point: ExtensionPoint;
   plugin_id: string;
   version: string;
   display_name?: string | null;
@@ -119,13 +123,60 @@ export interface ExtensionManifestV1 {
   homepage?: string | null;
   publisher: string;
   license: string;
-  protocol_version: string;
-  entrypoint?: string[] | null;
-  capabilities: string[];
-  resource?: { memory_mb: number } | null;
-  extension?: InferenceExtensionV1 | Record<string, unknown>;
   artifact?: string | null;
 }
+
+export interface InferenceExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "inference";
+  protocol_version: "yoao-inference/v2";
+  capabilities: InferenceCapability[];
+  entrypoint?: string[] | null;
+  resource?: { memory_mb: number } | null;
+  extension: InferenceExtensionV1;
+}
+
+export interface TrainerExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "trainer";
+  protocol_version: "yoao-trainer/v1";
+  capabilities: TrainerCapability[];
+  entrypoint: string[];
+  resource: { memory_mb: number };
+  extension?: Record<string, unknown>;
+}
+
+export interface NotificationChannelExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "notification_channel";
+  protocol_version: "yoao-notification-channel/v1";
+  capabilities: NotificationChannelCapability[];
+  entrypoint: string[];
+  resource: { memory_mb: number };
+  extension?: Record<string, unknown>;
+}
+
+export interface FormatAdapterExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "format_adapter";
+  protocol_version: "yoao-format-adapter/v1";
+  capabilities: FormatAdapterCapability[];
+  entrypoint: string[];
+  resource: { memory_mb: number };
+  extension?: Record<string, unknown>;
+}
+
+export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "theme";
+  protocol_version: "yoao-theme/v1";
+  capabilities: ThemeCapability[];
+  entrypoint?: string[] | null;
+  resource?: { memory_mb: number } | null;
+  extension?: Record<string, unknown>;
+}
+
+export type ExtensionManifestV1 =
+  | InferenceExtensionManifestV1
+  | TrainerExtensionManifestV1
+  | NotificationChannelExtensionManifestV1
+  | FormatAdapterExtensionManifestV1
+  | ThemeExtensionManifestV1;
 
 export interface ThemeTokensDocument {
   light?: Record<string, string>;
@@ -168,17 +219,33 @@ export interface ValidationIssueV1 {
   field?: string | null;
 }
 
-export interface ValidateConfigResultV1 {
+export interface ValidateConfigValidResultV1 {
   protocol_version: "yoao-trainer/v1";
-  valid: boolean;
+  valid: true;
+  schema_id: string;
+  schema_digest: string;
+  resolved_config?: Record<string, unknown>;
+  effective_values?: Record<string, unknown>;
+  origins?: Record<string, string>;
+  inactive?: Record<string, string>;
+  issues?: readonly [];
+}
+
+export interface ValidateConfigInvalidResultV1 {
+  protocol_version: "yoao-trainer/v1";
+  valid: false;
   schema_id?: string | null;
   schema_digest?: string | null;
   resolved_config?: Record<string, unknown>;
   effective_values?: Record<string, unknown>;
   origins?: Record<string, string>;
   inactive?: Record<string, string>;
-  issues?: ValidationIssueV1[];
+  issues: [ValidationIssueV1, ...ValidationIssueV1[]];
 }
+
+export type ValidateConfigResultV1 =
+  | ValidateConfigValidResultV1
+  | ValidateConfigInvalidResultV1;
 
 export interface TrainSpecV1 {
   protocol_version: "yoao-trainer/v1";
@@ -201,16 +268,55 @@ export interface TrainSpecV1 {
   native_budget?: Record<string, unknown> | null;
 }
 
-export interface TrainEventV1 {
+export interface TrainEventBaseV1 {
   seq: number;
-  kind: "phase" | "epoch" | "progress" | "checkpoint" | "warning";
-  phase?: string | null;
-  epoch?: number | null;
   total_epochs?: number | null;
-  progress?: number | null;
   metrics?: Record<string, unknown>;
   detail?: Record<string, unknown>;
 }
+
+export interface TrainPhaseEventV1 extends TrainEventBaseV1 {
+  kind: "phase";
+  phase: string;
+  epoch?: number | null;
+  progress?: number | null;
+}
+
+export interface TrainEpochEventV1 extends TrainEventBaseV1 {
+  kind: "epoch";
+  epoch: number;
+  phase?: string | null;
+  progress?: number | null;
+}
+
+export interface TrainProgressEventV1 extends TrainEventBaseV1 {
+  kind: "progress";
+  progress: number;
+  phase?: string | null;
+  epoch?: number | null;
+}
+
+export interface TrainCheckpointEventV1 extends TrainEventBaseV1 {
+  kind: "checkpoint";
+  epoch: number;
+  phase?: string | null;
+  progress?: number | null;
+}
+
+export interface TrainWarningEventV1 extends TrainEventBaseV1 {
+  kind: "warning";
+  phase?: string | null;
+  epoch?: number | null;
+  progress?: number | null;
+  detail: Record<string, unknown>;
+}
+
+export type TrainEventV1 =
+  | TrainPhaseEventV1
+  | TrainEpochEventV1
+  | TrainProgressEventV1
+  | TrainCheckpointEventV1
+  | TrainWarningEventV1;
 
 export interface TrainArtifactV1 {
   role: "weights" | "checkpoint" | "metrics" | "config" | "input_membership" | "extra";
@@ -219,14 +325,34 @@ export interface TrainArtifactV1 {
   size_bytes: number;
 }
 
-export interface TrainReceiptV1 {
+export interface TrainReceiptBaseV1 {
   protocol_version: "yoao-trainer/v1";
-  status: "succeeded" | "failed" | "cancelled";
   artifacts?: TrainArtifactV1[];
   serving_compatibility?: ServingCompatibilityV1 | null;
+}
+
+export interface TrainSucceededReceiptV1 extends TrainReceiptBaseV1 {
+  status: "succeeded";
+  failure_code?: null;
+  failure_message?: null;
+}
+
+export interface TrainFailedReceiptV1 extends TrainReceiptBaseV1 {
+  status: "failed";
+  failure_code: string;
+  failure_message?: string | null;
+}
+
+export interface TrainCancelledReceiptV1 extends TrainReceiptBaseV1 {
+  status: "cancelled";
   failure_code?: string | null;
   failure_message?: string | null;
 }
+
+export type TrainReceiptV1 =
+  | TrainSucceededReceiptV1
+  | TrainFailedReceiptV1
+  | TrainCancelledReceiptV1;
 
 export interface PreviewSourceV1 {
   task_id: string;
@@ -269,19 +395,34 @@ export interface PreviewOutputV1 {
   metadata?: Record<string, unknown>;
 }
 
-export interface PreviewReportV1 {
+export interface PreviewReportBaseV1 {
   protocol_version: "yoao-trainer/v1";
-  status: "succeeded" | "failed";
   input_digest: string;
   policy_digest: string;
-  cuda_initialized?: boolean;
-  outputs?: PreviewOutputV1[];
   warnings?: string[];
   runtime?: Record<string, unknown>;
   details?: Record<string, unknown>;
-  failure_code?: string | null;
+}
+
+export interface PreviewSucceededReportV1 extends PreviewReportBaseV1 {
+  status: "succeeded";
+  cuda_initialized?: false;
+  outputs: [PreviewOutputV1, ...PreviewOutputV1[]];
+  failure_code?: null;
+  failure_message?: null;
+}
+
+export interface PreviewFailedReportV1 extends PreviewReportBaseV1 {
+  status: "failed";
+  cuda_initialized?: boolean;
+  outputs?: PreviewOutputV1[];
+  failure_code: string;
   failure_message?: string | null;
 }
+
+export type PreviewReportV1 =
+  | PreviewSucceededReportV1
+  | PreviewFailedReportV1;
 
 export function validateManifest(manifest: unknown): ExtensionManifestV1;
 export function validateThemeTokens(themeDoc: unknown): ThemeTokensDocument;
