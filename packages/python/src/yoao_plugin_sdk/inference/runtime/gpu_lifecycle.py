@@ -1,20 +1,24 @@
 """Managed GPU lifecycle state domain.
 
-The shared protocol package owns only wire models.  This module deliberately keeps
-YOLO's pool, borrower, active-operation, replay, and fencing state local to the single
-uvicorn worker that owns the model pool.
+The shared protocol package owns only wire models. This module deliberately keeps
+pool, borrower, active-operation, replay, and fencing state local to the single
+worker process that owns the model pool(s).
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping
+from typing import Any, Protocol
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from yoao_protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
 from yoao_protocol_v2.lifecycle import (
+    WORKLOAD_ADMISSION_SCOPES,
     AdmissionScope,
     AdmissionTokenClaims,
     AdmissionTokenError,
@@ -29,13 +33,9 @@ from yoao_protocol_v2.lifecycle import (
     LifecycleState,
     ManagedUnloadResponse,
     PoolResidency,
-    WORKLOAD_ADMISSION_SCOPES,
     validate_canonical_positive_int64,
     verify_admission_token,
 )
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-from typing import Protocol
 
 
 class LifecyclePool(Protocol):
@@ -45,7 +45,6 @@ class LifecyclePool(Protocol):
     async def shutdown(self) -> None: ...
 
 
-ControlPhase = Literal["normal", "draining", "unloading", "unknown"]
 Fingerprint = tuple[Any, ...]
 
 
@@ -92,6 +91,236 @@ class _CleanupRecord:
     task: asyncio.Task[Any]
 
 
+# ---------------------------------------------------------------------------
+# Explicit discriminated-union lifecycle state variants
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyIdle:
+    unmanaged_tainted: bool = False
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    generation_open: bool = False
+    last_mode: _ModeRecord | None = None
+    last_reset: _CleanupRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyCleaning:
+    unmanaged_tainted: bool = False
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    generation_open: bool = False
+    last_mode: _ModeRecord | None = None
+    last_reset: _CleanupRecord | None = None
+    is_idle_unload: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EnforceIdle:
+    identity: BoundLifecycleIdentity
+    control_epoch: str
+    generation: str | None = None
+    last_mode: _ModeRecord | None = None
+    last_unload: _CleanupRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EnforceOpen:
+    identity: BoundLifecycleIdentity
+    control_epoch: str
+    generation: str
+    last_mode: _ModeRecord | None = None
+    last_resume: _ResumeRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EnforceDraining:
+    identity: BoundLifecycleIdentity
+    control_epoch: str
+    generation: str
+    drain: _DrainRecord
+    last_mode: _ModeRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EnforceUnloading:
+    identity: BoundLifecycleIdentity
+    control_epoch: str
+    generation: str
+    drain: _DrainRecord | None = None
+    last_mode: _ModeRecord | None = None
+    active_unload: _CleanupRecord | None = None
+    is_idle_unload: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Unknown:
+    gate: LifecycleGate
+    unmanaged_tainted: bool = True
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    last_mode: _ModeRecord | None = None
+    last_reset: _CleanupRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalDraining:
+    gate: LifecycleGate
+    terminal_identity: tuple[str, ...]
+    terminal_task: asyncio.Task[dict[str, Any]]
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    drain: _DrainRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalUnloading:
+    gate: LifecycleGate
+    terminal_identity: tuple[str, ...]
+    terminal_task: asyncio.Task[dict[str, Any]]
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    drain: _DrainRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Terminated:
+    gate: LifecycleGate
+    terminal_identity: tuple[str, ...]
+    terminal_task: asyncio.Task[dict[str, Any]]
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    drain: _DrainRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalFailed:
+    gate: LifecycleGate
+    terminal_identity: tuple[str, ...]
+    terminal_task: asyncio.Task[dict[str, Any]]
+    error: str = ""
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+    drain: _DrainRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ShuttingDown:
+    previous_gate: LifecycleGate
+    previous_terminal: bool = False
+    previous_unknown: bool = False
+    terminal_identity: tuple[str, ...] | None = None
+    terminal_task: asyncio.Task[dict[str, Any]] | None = None
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Closed:
+    gate: LifecycleGate
+    terminal: bool = False
+    unknown: bool = False
+    terminal_identity: tuple[str, ...] | None = None
+    terminal_task: asyncio.Task[dict[str, Any]] | None = None
+    identity: BoundLifecycleIdentity | None = None
+    control_epoch: str | None = None
+    generation: str | None = None
+
+
+LifecycleStateVariant = (
+    LegacyIdle
+    | LegacyCleaning
+    | EnforceIdle
+    | EnforceOpen
+    | EnforceDraining
+    | EnforceUnloading
+    | Unknown
+    | TerminalDraining
+    | TerminalUnloading
+    | Terminated
+    | TerminalFailed
+    | ShuttingDown
+    | Closed
+)
+
+_TERMINAL_STATES = (TerminalDraining, TerminalUnloading, Terminated, TerminalFailed)
+_FENCED_STATES = (
+    TerminalDraining,
+    TerminalUnloading,
+    Terminated,
+    TerminalFailed,
+    ShuttingDown,
+    Closed,
+)
+
+LIFECYCLE_TRANSITIONS: dict[
+    type[LifecycleStateVariant], frozenset[type[LifecycleStateVariant]]
+] = {
+    LegacyIdle: frozenset(
+        {
+            LegacyIdle,
+            LegacyCleaning,
+            EnforceIdle,
+            Unknown,
+            TerminalDraining,
+            ShuttingDown,
+        }
+    ),
+    LegacyCleaning: frozenset(
+        {LegacyIdle, Unknown, TerminalDraining, ShuttingDown}
+    ),
+    EnforceIdle: frozenset(
+        {
+            EnforceIdle,
+            EnforceOpen,
+            EnforceDraining,
+            EnforceUnloading,
+            LegacyIdle,
+            Unknown,
+            TerminalDraining,
+            ShuttingDown,
+        }
+    ),
+    EnforceOpen: frozenset(
+        {
+            EnforceOpen,
+            EnforceIdle,
+            EnforceDraining,
+            EnforceUnloading,
+            LegacyIdle,
+            Unknown,
+            TerminalDraining,
+            ShuttingDown,
+        }
+    ),
+    EnforceDraining: frozenset(
+        {EnforceOpen, EnforceUnloading, TerminalDraining, ShuttingDown}
+    ),
+    EnforceUnloading: frozenset(
+        {EnforceIdle, EnforceOpen, Unknown, TerminalDraining, ShuttingDown}
+    ),
+    Unknown: frozenset(
+        {LegacyIdle, LegacyCleaning, TerminalDraining, ShuttingDown}
+    ),
+    TerminalDraining: frozenset({TerminalUnloading, TerminalFailed, ShuttingDown}),
+    TerminalUnloading: frozenset({Terminated, TerminalFailed, ShuttingDown}),
+    Terminated: frozenset({ShuttingDown}),
+    TerminalFailed: frozenset({ShuttingDown}),
+    ShuttingDown: frozenset({Closed}),
+    Closed: frozenset(),
+}
+
+
 class WorkloadOperation:
     """One admitted request whose active lifetime may outlive its HTTP coroutine."""
 
@@ -124,10 +353,12 @@ class WorkloadOperation:
         if self._closed:
             return
         if self._close_task is None:
+            pending = set(self._pending_futures)
+            self._pending_futures.clear()
             self._close_task = asyncio.create_task(
                 self._lifecycle._close_workload(  # noqa: SLF001
                     self._operation_id,
-                    self._pending_futures,
+                    pending,
                 )
             )
 
@@ -160,14 +391,19 @@ class TerminalDrainMixin:
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
         identity = ("cpu", registry_id, boot_id, operation_id)
         async with self._lock:
+            if isinstance(self._state, (ShuttingDown, Closed)):
+                raise LifecycleHTTPError(
+                    LifecycleErrorCode.BACKEND_DRAINING,
+                    message="installation is shutting down",
+                )
             if (
                 not self._terminal_cpu_enabled
                 or not self._expected_registry_id
                 or self._expected_gpu_resource_id
                 or registry_id != self._expected_registry_id
                 or boot_id != self._boot_id
-                or self._identity is not None
-                or self._gate is not LifecycleGate.LEGACY
+                or self._state_identity(self._state) is not None
+                or self._state_gate(self._state) is not LifecycleGate.LEGACY
             ):
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
             proof = {
@@ -179,7 +415,15 @@ class TerminalDrainMixin:
                 "pool_ids": list(self._terminal_pool_ids),
                 "unloaded": True,
             }
-            task = self._start_terminal_locked(identity, proof)
+            task = self._start_terminal_locked(
+                identity,
+                proof,
+                gate=LifecycleGate.LEGACY,
+                bound_identity=None,
+                control_epoch=None,
+                generation=None,
+                drain=None,
+            )
         return {**await asyncio.shield(task), "pool_ids": list(self._terminal_pool_ids)}
 
     async def terminal_drain_signed(
@@ -207,49 +451,56 @@ class TerminalDrainMixin:
             claims.operation or "",
         )
         async with self._lock:
+            if isinstance(self._state, (ShuttingDown, Closed)):
+                raise LifecycleHTTPError(
+                    LifecycleErrorCode.BACKEND_DRAINING,
+                    message="installation is shutting down",
+                )
             if self._expected_identity != BoundLifecycleIdentity(
                 backend_registry_id=claims.backend_registry_id,
                 gpu_resource_id=claims.gpu_resource_id,
             ):
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
             self._validate_control_claim_locked(claims, AdmissionScope.DRAIN)
-            if (
-                self._identity is not None
-                and claims.control_epoch != self._control_epoch
-            ):
+            current_identity = self._state_identity(self._state)
+            current_epoch = self._state_control_epoch(self._state)
+            current_gate = self._state_gate(self._state)
+            if current_identity is not None and claims.control_epoch != current_epoch:
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
-            if self._identity is None and (
-                self._gate is not LifecycleGate.LEGACY
-                or self._control_epoch is not None
+            if current_identity is None and (
+                current_gate is not LifecycleGate.LEGACY or current_epoch is not None
             ):
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
             if not claims.owner or not claims.operation:
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
+
+            expected_drain = _DrainRecord(canonical, claims.owner, claims.operation)
+            bound_id = self._bound_identity_from_claims(claims)
+            if not isinstance(self._state, _TERMINAL_STATES):
+                current_gen = self._state_generation(self._state)
+                if (
+                    isinstance(self._state, EnforceDraining)
+                    and self._state.generation == canonical
+                ):
+                    if self._state.drain != expected_drain:
+                        raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
+                elif (
+                    isinstance(
+                        self._state,
+                        (LegacyCleaning, EnforceUnloading, Unknown),
+                    )
+                    or (
+                        current_gen is not None
+                        and int(canonical) <= int(current_gen)
+                    )
+                ):
+                    raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+
             self._consume_jti_locked(
                 claims,
                 self._fingerprint("/terminal-drain", canonical, claims),
                 workload=False,
             )
-            if self._terminal_identity is None:
-                expected = _DrainRecord(canonical, claims.owner, claims.operation)
-                if self._phase == "draining" and self._generation == canonical:
-                    if self._current_drain is None or (
-                        self._current_drain.generation,
-                        self._current_drain.owner,
-                        self._current_drain.operation,
-                    ) != (canonical, claims.owner, claims.operation):
-                        raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                elif self._phase not in {"normal", "draining"} or (
-                    self._generation is not None
-                    and int(canonical) <= int(self._generation)
-                ):
-                    raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-                self._bind_identity_locked(claims)
-                self._control_epoch = claims.control_epoch
-                self._gate = LifecycleGate.ENFORCE
-                self._generation = canonical
-                self._generation_open = False
-                self._current_drain = expected
             proof = {
                 "registry_id": claims.backend_registry_id,
                 "gpu_resource_id": claims.gpu_resource_id,
@@ -260,60 +511,120 @@ class TerminalDrainMixin:
                 "pool_ids": list(self._terminal_pool_ids),
                 "unloaded": True,
             }
-            task = self._start_terminal_locked(identity, proof)
+            task = self._start_terminal_locked(
+                identity,
+                proof,
+                gate=LifecycleGate.ENFORCE,
+                bound_identity=bound_id,
+                control_epoch=claims.control_epoch,
+                generation=canonical,
+                drain=expected_drain,
+            )
         return {**await asyncio.shield(task), "pool_ids": list(self._terminal_pool_ids)}
 
     def _start_terminal_locked(
         self,
         identity: tuple[str, ...],
         proof: dict[str, Any],
+        *,
+        gate: LifecycleGate,
+        bound_identity: BoundLifecycleIdentity | None,
+        control_epoch: str | None,
+        generation: str | None,
+        drain: _DrainRecord | None,
     ) -> asyncio.Task[dict[str, Any]]:
-        if self._terminal_identity is not None:
-            if self._terminal_identity != identity:
+        if isinstance(self._state, _TERMINAL_STATES):
+            if self._state.terminal_identity != identity:
                 raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-            assert self._terminal_task is not None
-            return self._terminal_task
-        self._terminal_identity = identity
-        self._generation_open = False
-        if self._phase in {"normal", "unknown"}:
-            self._phase = "draining"
+            return self._state.terminal_task
         task = asyncio.create_task(self._execute_terminal_drain(proof))
         task.add_done_callback(self._consume_task_result)
-        self._terminal_task = task
+        self._transition_locked(
+            TerminalDraining(
+                gate=gate,
+                terminal_identity=identity,
+                terminal_task=task,
+                identity=bound_identity,
+                control_epoch=control_epoch,
+                generation=generation,
+                drain=drain,
+            )
+        )
         return task
 
     async def _execute_terminal_drain(self, proof: dict[str, Any]) -> dict[str, Any]:
         try:
             while True:
                 async with self._lock:
-                    # A cleanup admitted before the terminal fence owns the pool
-                    # until it finishes; it must not race the terminal cleanup.
-                    if self._phase != "unloading":
-                        self._phase = "draining"
-                        snapshot = await self._pool.snapshot()
-                        if not self._active and not self._pool_is_active(snapshot):
-                            self._phase = "unloading"
-                            break
+                    if not isinstance(self._state, TerminalDraining):
+                        raise RuntimeError(
+                            f"terminal drain interrupted by {type(self._state).__name__}"
+                        )
+                    _per_pool, snapshot = await self._snapshot_pools()
+                    if not self._active and not self._pool_is_active(snapshot):
+                        self._transition_locked(
+                            TerminalUnloading(
+                                gate=self._state.gate,
+                                terminal_identity=self._state.terminal_identity,
+                                terminal_task=self._state.terminal_task,
+                                identity=self._state.identity,
+                                control_epoch=self._state.control_epoch,
+                                generation=self._state.generation,
+                                drain=self._state.drain,
+                            )
+                        )
+                        break
                 await asyncio.sleep(0.01)
-            await self._pool.unload_all(reason="manual", force_cleanup=True)
+
+            if self._retire_sessions is not None:
+                await self._retire_sessions()
+            await self._unload_all_pools(reason="manual", force_cleanup=True)
+
             async with self._lock:
-                snapshot = await self._pool.snapshot()
-                if self._active or not self._pool_is_trusted_empty(snapshot):
+                _per_pool, snapshot = await self._snapshot_pools()
+                if (
+                    self._active
+                    or not self._pool_is_trusted_empty(snapshot)
+                    or int(snapshot.get("active_sessions", 0)) != 0
+                ):
                     raise RuntimeError(
                         "terminal drain did not produce trusted empty state"
                     )
-                self._phase = "draining"
+                if isinstance(self._state, TerminalUnloading):
+                    self._transition_locked(
+                        Terminated(
+                            gate=self._state.gate,
+                            terminal_identity=self._state.terminal_identity,
+                            terminal_task=self._state.terminal_task,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=self._state.generation,
+                            drain=self._state.drain,
+                        )
+                    )
             return proof
         except BaseException as exc:
             async with self._lock:
-                self._phase = "unknown"
+                if isinstance(self._state, (TerminalDraining, TerminalUnloading)):
+                    self._transition_locked(
+                        TerminalFailed(
+                            gate=self._state.gate,
+                            terminal_identity=self._state.terminal_identity,
+                            terminal_task=self._state.terminal_task,
+                            error=str(exc),
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=self._state.generation,
+                            drain=self._state.drain,
+                        )
+                    )
             raise LifecycleHTTPError(
                 LifecycleErrorCode.UNLOAD_FAILED,
                 message=str(exc),
             ) from exc
 
     def _require_not_terminal_locked(self) -> None:
-        if self._terminal_identity is not None:
+        if isinstance(self._state, _FENCED_STATES):
             raise LifecycleHTTPError(
                 LifecycleErrorCode.BACKEND_DRAINING,
                 message="installation is permanently draining",
@@ -321,11 +632,11 @@ class TerminalDrainMixin:
 
 
 class ManagedGpuLifecycle(TerminalDrainMixin):
-    """Single-process managed lifecycle guard for a model pool."""
+    """Single-process managed lifecycle guard for one or more model pools."""
 
     def __init__(
         self,
-        pool: LifecyclePool,
+        pool: LifecyclePool | Mapping[str, LifecyclePool] | None = None,
         *,
         verify_keyring: Mapping[str, Ed25519PublicKey],
         evictable_verified: bool = False,
@@ -334,14 +645,70 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         expected_gpu_resource_id: str | None = None,
         terminal_cpu_enabled: bool = False,
         allow_legacy_workloads: bool = True,
+        pool_id: str = "models",
+        pool_ids: Sequence[str] | None = None,
+        pools: Mapping[str, LifecyclePool] | None = None,
+        session_owned_pool_ids: Iterable[str] = (),
+        retire_sessions: Callable[[], Awaitable[None]] | None = None,
+        legacy_unload_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         if expected_gpu_resource_id and not expected_registry_id:
             raise ValueError("GPU lifecycle identity requires a registry identity")
+        if pool is not None and pools is not None:
+            raise ValueError("provide either pool or pools, not both")
+
+        self._composite_pool: LifecyclePool | None = None
+        if pools is not None:
+            if not pools:
+                raise ValueError("pools mapping must not be empty")
+            self._pools: dict[str, LifecyclePool] = dict(pools)
+            self._single_pool_mode = False
+            self._terminal_pool_ids = tuple(self._pools.keys())
+            if pool_ids is not None and tuple(pool_ids) != self._terminal_pool_ids:
+                raise ValueError("pool_ids must match pools keys when both are given")
+        elif isinstance(pool, Mapping):
+            if not pool:
+                raise ValueError("pools mapping must not be empty")
+            self._pools = dict(pool)
+            self._single_pool_mode = False
+            self._terminal_pool_ids = tuple(self._pools.keys())
+            if pool_ids is not None and tuple(pool_ids) != self._terminal_pool_ids:
+                raise ValueError("pool_ids must match pools keys when both are given")
+        elif pool is not None:
+            if pool_ids is not None:
+                ids = tuple(pool_ids)
+                if not ids or len(set(ids)) != len(ids):
+                    raise ValueError("pool_ids must be non-empty and unique")
+                if len(ids) == 1:
+                    self._pools = {ids[0]: pool}
+                    self._single_pool_mode = True
+                else:
+                    self._pools = {ids[0]: pool}
+                    self._single_pool_mode = False
+                    self._composite_pool = pool
+                self._terminal_pool_ids = ids
+            else:
+                self._pools = {pool_id: pool}
+                self._single_pool_mode = True
+                self._terminal_pool_ids = (pool_id,)
+        else:
+            raise ValueError("a pool or pools mapping is required")
+
+        self._session_owned_pool_ids = frozenset(session_owned_pool_ids)
+        unknown_session_pools = self._session_owned_pool_ids - set(
+            self._terminal_pool_ids
+        )
+        if unknown_session_pools:
+            raise ValueError(
+                f"unknown session_owned_pool_ids: {sorted(unknown_session_pools)}"
+            )
+
         self._expected_registry_id = expected_registry_id
         self._expected_gpu_resource_id = expected_gpu_resource_id
         self._terminal_cpu_enabled = terminal_cpu_enabled
-        self._terminal_pool_ids = ("models",)
         self._allow_legacy_workloads = allow_legacy_workloads
+        self._retire_sessions = retire_sessions
+        self._legacy_unload_fn = legacy_unload_fn
         self._expected_identity = (
             BoundLifecycleIdentity(
                 backend_registry_id=expected_registry_id,
@@ -350,34 +717,269 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             if expected_registry_id and expected_gpu_resource_id
             else None
         )
-        self._pool = pool
         self._verify_keyring = dict(verify_keyring)
         self._evictable_verified = evictable_verified
         self._boot_id = boot_id or uuid.uuid4().hex
         self._lock = asyncio.Lock()
 
-        self._gate = LifecycleGate.LEGACY
-        self._control_epoch: str | None = None
-        self._identity: BoundLifecycleIdentity | None = None
-        self._generation: str | None = None
-        self._generation_open = False
-        self._unmanaged_tainted = False
-        self._phase: ControlPhase = "normal"
-
+        self._state: LifecycleStateVariant = LegacyIdle()
         self._active: dict[str, _ActiveOperation] = {}
         self._jti_records: dict[str, _JTIRecord] = {}
-        self._current_drain: _DrainRecord | None = None
-        self._last_resume: _ResumeRecord | None = None
-        self._last_mode: _ModeRecord | None = None
-        self._last_reset: _CleanupRecord | None = None
-        self._last_unload: _CleanupRecord | None = None
+        self._reap_tasks: set[asyncio.Task[None]] = set()
+        self._idle_unload_task: asyncio.Task[int] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
-        self._terminal_identity: tuple[str, ...] | None = None
-        self._terminal_task: asyncio.Task[dict[str, Any]] | None = None
 
     @property
     def boot_id(self) -> str:
         return self._boot_id
+
+    @property
+    def state(self) -> LifecycleStateVariant:
+        return self._state
+
+    @property
+    def pool_ids(self) -> tuple[str, ...]:
+        return self._terminal_pool_ids
+
+    @property
+    def _terminal_identity(self) -> tuple[str, ...] | None:
+        return self._state_terminal_identity(self._state)
+
+    def _transition_locked(self, new_state: LifecycleStateVariant) -> None:
+        allowed = LIFECYCLE_TRANSITIONS.get(type(self._state), frozenset())
+        if type(new_state) not in allowed:
+            raise LifecycleHTTPError(
+                LifecycleErrorCode.TRANSITION_CONFLICT,
+                message=(
+                    f"illegal lifecycle transition "
+                    f"{type(self._state).__name__} -> {type(new_state).__name__}"
+                ),
+            )
+        self._state = new_state
+
+    @staticmethod
+    def _state_gate(state: LifecycleStateVariant) -> LifecycleGate:
+        if isinstance(state, (LegacyIdle, LegacyCleaning)):
+            return LifecycleGate.LEGACY
+        if isinstance(
+            state, (EnforceIdle, EnforceOpen, EnforceDraining, EnforceUnloading)
+        ):
+            return LifecycleGate.ENFORCE
+        if isinstance(state, ShuttingDown):
+            return state.previous_gate
+        return state.gate
+
+    @staticmethod
+    def _state_identity(
+        state: LifecycleStateVariant,
+    ) -> BoundLifecycleIdentity | None:
+        return state.identity
+
+    @staticmethod
+    def _state_control_epoch(state: LifecycleStateVariant) -> str | None:
+        return state.control_epoch
+
+    @staticmethod
+    def _state_generation(state: LifecycleStateVariant) -> str | None:
+        return state.generation
+
+    @staticmethod
+    def _state_last_mode(state: LifecycleStateVariant) -> _ModeRecord | None:
+        if isinstance(
+            state,
+            (
+                LegacyIdle,
+                LegacyCleaning,
+                EnforceIdle,
+                EnforceOpen,
+                EnforceDraining,
+                EnforceUnloading,
+                Unknown,
+            ),
+        ):
+            return state.last_mode
+        return None
+
+    @staticmethod
+    def _state_last_reset(state: LifecycleStateVariant) -> _CleanupRecord | None:
+        if isinstance(state, (LegacyIdle, LegacyCleaning, Unknown)):
+            return state.last_reset
+        return None
+
+    @staticmethod
+    def _state_terminal_identity(
+        state: LifecycleStateVariant,
+    ) -> tuple[str, ...] | None:
+        if isinstance(state, _FENCED_STATES):
+            return state.terminal_identity
+        return None
+
+    @staticmethod
+    def _state_terminal_task(
+        state: LifecycleStateVariant,
+    ) -> asyncio.Task[dict[str, Any]] | None:
+        if isinstance(state, _FENCED_STATES):
+            return state.terminal_task
+        return None
+
+    @staticmethod
+    def _aggregate_pool_snapshots(
+        per_pool: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        gpu_values = [snap["gpu_resident"] for snap in per_pool.values()]
+        if any(val is True for val in gpu_values):
+            gpu_resident: bool | None = True
+        elif any(val is None for val in gpu_values):
+            gpu_resident = None
+        else:
+            gpu_resident = False
+
+        devices = {
+            snap["device"]
+            for snap in per_pool.values()
+            if snap.get("device") is not None
+        }
+        return {
+            "cap": sum(int(snap["cap"]) for snap in per_pool.values()),
+            "current_size": sum(
+                int(snap["current_size"]) for snap in per_pool.values()
+            ),
+            "builders": sum(int(snap["builders"]) for snap in per_pool.values()),
+            "borrowers": sum(int(snap["borrowers"]) for snap in per_pool.values()),
+            "waiters": sum(int(snap["waiters"]) for snap in per_pool.values()),
+            "cleanup_in_progress": any(
+                bool(snap["cleanup_in_progress"]) for snap in per_pool.values()
+            ),
+            "cleanup_failed": any(
+                bool(snap["cleanup_failed"]) for snap in per_pool.values()
+            ),
+            "gpu_resident": gpu_resident,
+            "device": next(iter(devices)) if len(devices) == 1 else None,
+            "active_sessions": sum(
+                int(snap.get("active_sessions", 0)) for snap in per_pool.values()
+            ),
+            "pools": per_pool,
+        }
+
+    async def _snapshot_pools(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if self._composite_pool is not None:
+            snapshot_for = getattr(self._composite_pool, "snapshot_for", None)
+            if callable(snapshot_for):
+                per_pool = {
+                    pid: await snapshot_for(pid) for pid in self._terminal_pool_ids
+                }
+                return per_pool, self._aggregate_pool_snapshots(per_pool)
+            raw = await self._composite_pool.snapshot()
+            raw_pools = raw.get("pools")
+            if isinstance(raw_pools, Mapping):
+                per_pool = {
+                    pid: dict(raw_pools[pid]) for pid in self._terminal_pool_ids
+                }
+            else:
+                per_pool = {pid: raw for pid in self._terminal_pool_ids}
+            return per_pool, raw
+
+        per_pool = {}
+        for pid, pool in self._pools.items():
+            per_pool[pid] = await pool.snapshot()
+        if self._single_pool_mode:
+            only = per_pool[self._terminal_pool_ids[0]]
+            return per_pool, only
+        return per_pool, self._aggregate_pool_snapshots(per_pool)
+
+    def _unique_pools(self) -> tuple[LifecyclePool, ...]:
+        if self._composite_pool is not None:
+            return (self._composite_pool,)
+        return tuple(self._pools.values())
+
+    async def _unload_all_pools(self, *, reason: str, force_cleanup: bool) -> int:
+        total = 0
+        first_error: BaseException | None = None
+        for pool in self._unique_pools():
+            try:
+                total += await pool.unload_all(
+                    reason=reason, force_cleanup=force_cleanup
+                )
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        return total
+
+    @staticmethod
+    async def _call_unload_idle(
+        pool: LifecyclePool,
+        *,
+        idle_before: float,
+        pool_id: str | None,
+        include_sessions: bool,
+    ) -> int:
+        params = inspect.signature(pool.unload_idle).parameters
+        accepts_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict[str, Any] = {"idle_before": idle_before}
+        if pool_id is not None and (accepts_varkw or "pool_id" in params):
+            kwargs["pool_id"] = pool_id
+        if not include_sessions and (accepts_varkw or "include_sessions" in params):
+            kwargs["include_sessions"] = False
+        return await pool.unload_idle(**kwargs)
+
+    async def _unload_idle_pool(self, pid: str, *, idle_before: float) -> int:
+        include_sessions = pid not in self._session_owned_pool_ids
+        if self._composite_pool is not None:
+            return await self._call_unload_idle(
+                self._composite_pool,
+                idle_before=idle_before,
+                pool_id=pid,
+                include_sessions=include_sessions,
+            )
+        return await self._call_unload_idle(
+            self._pools[pid],
+            idle_before=idle_before,
+            pool_id=None,
+            include_sessions=include_sessions,
+        )
+
+    async def _unload_idle_pools(self, *, idle_before: float) -> int:
+        total = 0
+        first_error: BaseException | None = None
+        for pid in self._terminal_pool_ids:
+            try:
+                total += await self._unload_idle_pool(pid, idle_before=idle_before)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        return total
+
+    async def _shutdown_pools(self) -> None:
+        first_error: BaseException | None = None
+        for pool in self._unique_pools():
+            try:
+                await pool.shutdown()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    async def begin_maintenance(self) -> WorkloadOperation:
+        """Admit a non-GPU maintenance operation (e.g. model install) under terminal fencing."""
+        async with self._lock:
+            self._require_not_terminal_locked()
+            operation_id = f"maintenance:{uuid.uuid4().hex}"
+            self._active[operation_id] = _ActiveOperation()
+            return WorkloadOperation(
+                self,
+                operation_id,
+                managed=False,
+                generation=None,
+            )
 
     async def begin_workload(
         self,
@@ -386,7 +988,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         generation_header: str | None,
         token: str | None,
     ) -> WorkloadOperation:
-        """Admit a workload and consume its JTI before parsing the business body."""
+        """Admit a workload, validating gate/generation atomically before consuming JTI."""
 
         if scope not in WORKLOAD_ADMISSION_SCOPES:
             raise ValueError(f"{scope!r} is not a workload scope")
@@ -404,28 +1006,36 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         async with self._lock:
             self._prune_jtis_locked()
             self._require_not_terminal_locked()
-            if self._phase in {"draining", "unloading"}:
+            if isinstance(
+                self._state, (EnforceDraining, EnforceUnloading, LegacyCleaning)
+            ):
                 raise LifecycleHTTPError(
                     LifecycleErrorCode.BACKEND_DRAINING,
                     retry_after_s=1,
                 )
-            if self._phase == "unknown":
+            if isinstance(self._state, Unknown):
                 raise LifecycleHTTPError(
                     LifecycleErrorCode.TRANSITION_CONFLICT,
                     message="backend residency is unknown; signed reset is required",
                 )
-            if self._gate is LifecycleGate.LEGACY and not self._allow_legacy_workloads:
+            if isinstance(self._state, LegacyIdle) and not self._allow_legacy_workloads:
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
 
-            pool_snapshot = await self._pool.snapshot()
-            if self._gate is LifecycleGate.ENFORCE and pool_snapshot["cleanup_failed"]:
+            _per_pool, pool_snapshot = await self._snapshot_pools()
+            if (
+                isinstance(self._state, (EnforceIdle, EnforceOpen))
+                and pool_snapshot["cleanup_failed"]
+            ):
                 raise LifecycleHTTPError(
                     LifecycleErrorCode.TRANSITION_CONFLICT,
                     message="backend residency is unknown; signed reset is required",
                 )
 
             managed = False
-            if self._gate is LifecycleGate.ENFORCE:
+            next_state: LifecycleStateVariant | None = None
+            op_generation: str | None = None
+
+            if isinstance(self._state, (EnforceIdle, EnforceOpen)):
                 if token is None or generation_header is None:
                     raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
                 if token_error is not None:
@@ -433,20 +1043,34 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 assert claims is not None and generation is not None
                 self._validate_bound_claim_locked(claims, scope)
                 self._require_claim_generation(claims, generation)
+                next_state = self._plan_enforce_generation_locked(
+                    generation, pool_snapshot
+                )
                 self._consume_jti_locked(
                     claims,
                     self._fingerprint("workload", scope, generation, claims),
                     workload=True,
                 )
-                await self._adopt_or_match_generation_locked(generation)
+                if next_state is not None:
+                    self._transition_locked(next_state)
                 operation_id = claims.jti
                 managed = True
+                op_generation = generation
             else:
+                assert isinstance(self._state, LegacyIdle)
                 if token is None and generation_header is None:
                     operation_id = f"legacy:{uuid.uuid4().hex}"
-                    self._generation = None
-                    self._generation_open = False
-                    self._unmanaged_tainted = True
+                    self._transition_locked(
+                        LegacyIdle(
+                            unmanaged_tainted=True,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=None,
+                            generation_open=False,
+                            last_mode=self._state.last_mode,
+                            last_reset=self._state.last_reset,
+                        )
+                    )
                 else:
                     if token is None or generation_header is None:
                         raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
@@ -455,7 +1079,10 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                     assert claims is not None and generation is not None
                     self._validate_bound_claim_locked(claims, scope)
                     self._require_claim_generation(claims, generation)
-                    if generation != self._generation or not self._generation_open:
+                    if (
+                        generation != self._state.generation
+                        or not self._state.generation_open
+                    ):
                         raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
                     self._consume_jti_locked(
                         claims,
@@ -464,14 +1091,50 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                     )
                     operation_id = claims.jti
                     managed = True
+                    op_generation = generation
 
             self._active[operation_id] = _ActiveOperation()
             return WorkloadOperation(
                 self,
                 operation_id,
                 managed=managed,
-                generation=self._generation if managed else None,
+                generation=op_generation,
             )
+
+    def _plan_enforce_generation_locked(
+        self,
+        generation: str,
+        pool_snapshot: dict[str, Any],
+    ) -> EnforceOpen | None:
+        assert isinstance(self._state, (EnforceIdle, EnforceOpen))
+        if isinstance(self._state, EnforceOpen):
+            if generation == self._state.generation:
+                return None
+            if int(generation) <= int(self._state.generation):
+                raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+            if self._active or not self._pool_is_trusted_empty(pool_snapshot):
+                raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+            return EnforceOpen(
+                identity=self._state.identity,
+                control_epoch=self._state.control_epoch,
+                generation=generation,
+                last_mode=self._state.last_mode,
+                last_resume=None,
+            )
+        # EnforceIdle
+        if self._state.generation is not None and int(generation) <= int(
+            self._state.generation
+        ):
+            raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+        if self._active or not self._pool_is_trusted_empty(pool_snapshot):
+            raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+        return EnforceOpen(
+            identity=self._state.identity,
+            control_epoch=self._state.control_epoch,
+            generation=generation,
+            last_mode=self._state.last_mode,
+            last_resume=None,
+        )
 
     async def _close_workload(
         self,
@@ -489,7 +1152,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             if not record.pending_futures:
                 self._active.pop(operation_id, None)
                 return
-            for future in record.pending_futures:
+            for future in list(record.pending_futures):
                 future.add_done_callback(
                     lambda done, op_id=operation_id: self._schedule_future_finished(
                         op_id, done
@@ -505,7 +1168,13 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._future_finished(operation_id, future))
+        task = loop.create_task(self._future_finished(operation_id, future))
+        self._reap_tasks.add(task)
+        task.add_done_callback(self._reap_task_done)
+
+    def _reap_task_done(self, task: asyncio.Task[None]) -> None:
+        self._reap_tasks.discard(task)
+        self._consume_task_result(task)
 
     async def _future_finished(
         self,
@@ -527,11 +1196,11 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
     async def snapshot_and_residency(
         self,
     ) -> tuple[dict[str, Any], BackendResidency]:
-        """Return legacy pool and lifecycle views from one ordered lock snapshot."""
+        """Return pool snapshot and lifecycle view from one ordered lock snapshot."""
 
         async with self._lock:
-            snapshot = await self._pool.snapshot()
-            return snapshot, self._build_residency_locked(snapshot)
+            per_pool, snapshot = await self._snapshot_pools()
+            return snapshot, self._build_residency_locked(per_pool, snapshot)
 
     async def set_mode(
         self,
@@ -561,49 +1230,84 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 )
             self._consume_jti_locked(claims, fingerprint, workload=False)
             incoming = int(request.control_epoch)
-            current = (
-                int(self._control_epoch) if self._control_epoch is not None else None
+            current_epoch = self._state_control_epoch(self._state)
+            current = int(current_epoch) if current_epoch is not None else None
+            mode_record = _ModeRecord(
+                request.control_epoch,
+                request.gate,
+                claims.owner or "",
+                claims.operation or "",
             )
             if current == incoming:
-                expected = _ModeRecord(
-                    request.control_epoch,
-                    request.gate,
-                    claims.owner or "",
-                    claims.operation or "",
-                )
-                if self._last_mode != expected:
+                if self._state_last_mode(self._state) != mode_record:
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                snapshot = await self._pool.snapshot()
-                return self._mode_response_locked(snapshot)
+                per_pool, snapshot = await self._snapshot_pools()
+                return self._mode_response_locked(per_pool, snapshot)
             if current is not None and incoming < current:
                 raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
+
             recovering_to_legacy = (
-                self._phase == "unknown" and request.gate is LifecycleGate.LEGACY
+                isinstance(self._state, Unknown)
+                and request.gate is LifecycleGate.LEGACY
             )
-            if self._phase != "normal" and not recovering_to_legacy:
+            if (
+                not isinstance(self._state, (LegacyIdle, EnforceIdle, EnforceOpen))
+                and not recovering_to_legacy
+            ):
                 raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
 
-            snapshot = await self._pool.snapshot()
+            per_pool, snapshot = await self._snapshot_pools()
             if self._active or self._pool_is_active(snapshot):
                 raise LifecycleHTTPError(LifecycleErrorCode.BACKEND_ACTIVE)
+
+            unmanaged_tainted = (
+                self._state.unmanaged_tainted
+                if isinstance(self._state, (LegacyIdle, Unknown))
+                else False
+            )
             if request.gate is LifecycleGate.ENFORCE and (
-                self._unmanaged_tainted or not self._pool_is_trusted_empty(snapshot)
+                unmanaged_tainted or not self._pool_is_trusted_empty(snapshot)
             ):
                 raise LifecycleHTTPError(
                     LifecycleErrorCode.TRANSITION_CONFLICT,
                     message="signed reset and trusted empty residency are required",
                 )
 
-            self._bind_identity_locked(claims)
-            self._control_epoch = request.control_epoch
-            self._gate = request.gate
-            self._last_mode = _ModeRecord(
-                request.control_epoch,
-                request.gate,
-                claims.owner or "",
-                claims.operation or "",
-            )
-            return self._mode_response_locked(snapshot)
+            bound_id = self._bound_identity_from_claims(claims)
+            if request.gate is LifecycleGate.ENFORCE:
+                if isinstance(self._state, EnforceOpen):
+                    self._transition_locked(
+                        EnforceOpen(
+                            identity=bound_id,
+                            control_epoch=request.control_epoch,
+                            generation=self._state.generation,
+                            last_mode=mode_record,
+                            last_resume=self._state.last_resume,
+                        )
+                    )
+                else:
+                    self._transition_locked(
+                        EnforceIdle(
+                            identity=bound_id,
+                            control_epoch=request.control_epoch,
+                            generation=self._state_generation(self._state),
+                            last_mode=mode_record,
+                            last_unload=None,
+                        )
+                    )
+            else:
+                self._transition_locked(
+                    LegacyIdle(
+                        unmanaged_tainted=unmanaged_tainted,
+                        identity=bound_id,
+                        control_epoch=request.control_epoch,
+                        generation=self._state_generation(self._state),
+                        generation_open=isinstance(self._state, EnforceOpen),
+                        last_mode=mode_record,
+                        last_reset=None,
+                    )
+                )
+            return self._mode_response_locked(per_pool, snapshot)
 
     async def reset(
         self,
@@ -628,55 +1332,77 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             self._validate_control_claim_locked(claims, AdmissionScope.RESET)
             self._consume_jti_locked(claims, fingerprint, workload=False)
             incoming = int(request.control_epoch)
-            current = (
-                int(self._control_epoch) if self._control_epoch is not None else None
-            )
+            current_epoch = self._state_control_epoch(self._state)
+            current = int(current_epoch) if current_epoch is not None else None
             expected = (
                 request.control_epoch,
                 claims.owner or "",
                 claims.operation or "",
             )
+            last_reset = self._state_last_reset(self._state)
             if current == incoming:
                 if (
-                    self._last_reset is None
+                    last_reset is None
                     or (
-                        self._last_reset.epoch,
-                        self._last_reset.owner,
-                        self._last_reset.operation,
+                        last_reset.epoch,
+                        last_reset.owner,
+                        last_reset.operation,
                     )
                     != expected
                 ):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
+                unmanaged_tainted = (
+                    self._state.unmanaged_tainted
+                    if isinstance(self._state, (LegacyIdle, LegacyCleaning, Unknown))
+                    else False
+                )
                 if (
-                    self._unmanaged_tainted
-                    and self._last_reset.task.done()
-                    and self._last_reset.task.exception() is None
+                    unmanaged_tainted
+                    and last_reset.task.done()
+                    and last_reset.task.exception() is None
                 ):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                task = self._last_reset.task
+                task = last_reset.task
             else:
                 if current is not None and incoming < current:
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                if self._gate is not LifecycleGate.LEGACY:
+                if self._state_gate(self._state) is not LifecycleGate.LEGACY:
                     raise LifecycleHTTPError(
                         LifecycleErrorCode.TRANSITION_CONFLICT,
                         message="reset is only allowed in the legacy gate",
                     )
-                if self._phase in {"draining", "unloading"}:
+                if isinstance(self._state, LegacyCleaning):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                snapshot = await self._pool.snapshot()
+                _per_pool, snapshot = await self._snapshot_pools()
                 if self._active or self._pool_is_active(snapshot):
                     raise LifecycleHTTPError(LifecycleErrorCode.BACKEND_ACTIVE)
-                self._bind_identity_locked(claims)
-                self._control_epoch = request.control_epoch
-                self._phase = "unloading"
-                task = asyncio.create_task(self._execute_reset(request.control_epoch))
+                bound_id = self._bound_identity_from_claims(claims)
+                task = asyncio.create_task(
+                    self._execute_reset(request.control_epoch, bound_id)
+                )
                 task.add_done_callback(self._consume_task_result)
-                self._last_reset = _CleanupRecord(
+                reset_record = _CleanupRecord(
                     request.control_epoch,
                     claims.owner or "",
                     claims.operation or "",
                     task,
+                )
+                unmanaged_tainted = (
+                    self._state.unmanaged_tainted
+                    if isinstance(self._state, (LegacyIdle, Unknown))
+                    else True
+                )
+                self._transition_locked(
+                    LegacyCleaning(
+                        unmanaged_tainted=unmanaged_tainted,
+                        identity=bound_id,
+                        control_epoch=request.control_epoch,
+                        generation=self._state_generation(self._state),
+                        generation_open=False,
+                        last_mode=self._state_last_mode(self._state),
+                        last_reset=reset_record,
+                        is_idle_unload=False,
+                    )
                 )
         return await asyncio.shield(task)
 
@@ -698,33 +1424,36 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             self._require_not_terminal_locked()
             self._validate_enforced_transition_locked(claims, AdmissionScope.DRAIN)
             self._consume_jti_locked(claims, fingerprint, workload=False)
-            if self._generation == canonical:
-                expected = _DrainRecord(
-                    canonical,
-                    claims.owner or "",
-                    claims.operation or "",
-                )
-                if self._phase != "draining" or self._current_drain != expected:
-                    raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                snapshot = await self._pool.snapshot()
-                return self._drain_response_locked(snapshot, draining=True)
-            if self._generation is None or int(canonical) < int(self._generation):
-                raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-            if self._phase != "normal":
-                raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-
-            self._generation = canonical
-            self._generation_open = False
-            self._phase = "draining"
-            self._current_drain = _DrainRecord(
+            current_gen = self._state_generation(self._state)
+            expected = _DrainRecord(
                 canonical,
                 claims.owner or "",
                 claims.operation or "",
             )
-            self._last_resume = None
-            self._last_unload = None
-            snapshot = await self._pool.snapshot()
-            return self._drain_response_locked(snapshot, draining=True)
+            if current_gen == canonical:
+                if (
+                    not isinstance(self._state, EnforceDraining)
+                    or self._state.drain != expected
+                ):
+                    raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
+                per_pool, snapshot = await self._snapshot_pools()
+                return self._drain_response_locked(per_pool, snapshot, draining=True)
+            if current_gen is None or int(canonical) < int(current_gen):
+                raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
+            if not isinstance(self._state, (EnforceOpen, EnforceIdle)):
+                raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
+
+            self._transition_locked(
+                EnforceDraining(
+                    identity=self._state.identity,
+                    control_epoch=self._state.control_epoch,
+                    generation=canonical,
+                    drain=expected,
+                    last_mode=self._state.last_mode,
+                )
+            )
+            per_pool, snapshot = await self._snapshot_pools()
+            return self._drain_response_locked(per_pool, snapshot, draining=True)
 
     async def cancel_drain(
         self,
@@ -749,28 +1478,36 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 claims.owner or "",
                 claims.operation or "",
             )
-            if self._generation == canonical:
-                if self._phase != "normal" or self._last_resume != expected_resume:
+            current_gen = self._state_generation(self._state)
+            if current_gen == canonical:
+                if (
+                    not isinstance(self._state, EnforceOpen)
+                    or self._state.last_resume != expected_resume
+                ):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                snapshot = await self._pool.snapshot()
-                return self._drain_response_locked(snapshot, draining=False)
-            if self._generation is None or int(canonical) < int(self._generation):
+                per_pool, snapshot = await self._snapshot_pools()
+                return self._drain_response_locked(per_pool, snapshot, draining=False)
+            if current_gen is None or int(canonical) < int(current_gen):
                 raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-            if self._phase != "draining" or self._current_drain is None:
+            if not isinstance(self._state, EnforceDraining):
                 raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
             if (
-                claims.owner != self._current_drain.owner
-                or claims.operation != self._current_drain.operation
+                claims.owner != self._state.drain.owner
+                or claims.operation != self._state.drain.operation
             ):
                 raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
 
-            self._generation = canonical
-            self._generation_open = True
-            self._phase = "normal"
-            self._last_resume = expected_resume
-            self._current_drain = None
-            snapshot = await self._pool.snapshot()
-            return self._drain_response_locked(snapshot, draining=False)
+            self._transition_locked(
+                EnforceOpen(
+                    identity=self._state.identity,
+                    control_epoch=self._state.control_epoch,
+                    generation=canonical,
+                    last_mode=self._state.last_mode,
+                    last_resume=expected_resume,
+                )
+            )
+            per_pool, snapshot = await self._snapshot_pools()
+            return self._drain_response_locked(per_pool, snapshot, draining=False)
 
     async def managed_unload(
         self,
@@ -790,7 +1527,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             self._require_not_terminal_locked()
             self._validate_enforced_transition_locked(claims, AdmissionScope.UNLOAD)
             self._consume_jti_locked(claims, fingerprint, workload=False)
-            if canonical != self._generation:
+            if canonical != self._state_generation(self._state):
                 raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
             expected = (
                 canonical,
@@ -798,48 +1535,81 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 claims.operation or "",
             )
             if (
-                self._last_unload is not None
+                isinstance(self._state, EnforceUnloading)
+                and self._state.active_unload is not None
                 and (
-                    self._last_unload.epoch,
-                    self._last_unload.owner,
-                    self._last_unload.operation,
+                    self._state.active_unload.epoch,
+                    self._state.active_unload.owner,
+                    self._state.active_unload.operation,
                 )
                 == expected
             ):
-                task = self._last_unload.task
+                task = self._state.active_unload.task
+            elif (
+                isinstance(self._state, EnforceIdle)
+                and self._state.last_unload is not None
+                and (
+                    self._state.last_unload.epoch,
+                    self._state.last_unload.owner,
+                    self._state.last_unload.operation,
+                )
+                == expected
+            ):
+                task = self._state.last_unload.task
             else:
-                if self._phase != "draining" or self._current_drain is None:
+                if not isinstance(self._state, EnforceDraining):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
                 if (
-                    claims.owner != self._current_drain.owner
-                    or claims.operation != self._current_drain.operation
+                    claims.owner != self._state.drain.owner
+                    or claims.operation != self._state.drain.operation
                 ):
                     raise LifecycleHTTPError(LifecycleErrorCode.TRANSITION_CONFLICT)
-                snapshot = await self._pool.snapshot()
+                _per_pool, snapshot = await self._snapshot_pools()
                 if self._active or self._pool_is_active(snapshot):
                     raise LifecycleHTTPError(LifecycleErrorCode.BACKEND_ACTIVE)
-                self._phase = "unloading"
                 task = asyncio.create_task(self._execute_managed_unload(canonical))
                 task.add_done_callback(self._consume_task_result)
-                self._last_unload = _CleanupRecord(
+                unload_record = _CleanupRecord(
                     canonical,
                     claims.owner or "",
                     claims.operation or "",
                     task,
+                )
+                self._transition_locked(
+                    EnforceUnloading(
+                        identity=self._state.identity,
+                        control_epoch=self._state.control_epoch,
+                        generation=canonical,
+                        drain=self._state.drain,
+                        last_mode=self._state.last_mode,
+                        active_unload=unload_record,
+                        is_idle_unload=False,
+                    )
                 )
         return await asyncio.shield(task)
 
     async def legacy_unload(self) -> dict[str, Any]:
         async with self._lock:
             self._require_not_terminal_locked()
-            if self._gate is LifecycleGate.ENFORCE:
+            if self._state_gate(self._state) is LifecycleGate.ENFORCE:
                 raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
-            if self._phase != "normal":
+            if not isinstance(self._state, LegacyIdle):
                 return {"ok": True, "unloaded": 0}
-            snapshot = await self._pool.snapshot()
+            _per_pool, snapshot = await self._snapshot_pools()
             if self._active or self._pool_is_active(snapshot):
                 return {"ok": True, "unloaded": 0}
-            self._phase = "unloading"
+            self._transition_locked(
+                LegacyCleaning(
+                    unmanaged_tainted=self._state.unmanaged_tainted,
+                    identity=self._state.identity,
+                    control_epoch=self._state.control_epoch,
+                    generation=self._state.generation,
+                    generation_open=self._state.generation_open,
+                    last_mode=self._state.last_mode,
+                    last_reset=self._state.last_reset,
+                    is_idle_unload=False,
+                )
+            )
             task = asyncio.create_task(self._execute_legacy_unload())
             task.add_done_callback(self._consume_task_result)
 
@@ -849,57 +1619,219 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
 
     async def _execute_legacy_unload(self) -> dict[str, Any]:
         try:
-            count = await self._pool.unload_all(reason="manual", force_cleanup=True)
+            if self._legacy_unload_fn is not None:
+                result = dict(await self._legacy_unload_fn())
+            else:
+                if self._retire_sessions is not None:
+                    await self._retire_sessions()
+                count = await self._unload_all_pools(
+                    reason="manual", force_cleanup=True
+                )
+                result = {"ok": True, "unloaded": count}
         except BaseException:
             async with self._lock:
-                self._phase = "unknown"
-                self._generation = None
-                self._generation_open = False
-                self._unmanaged_tainted = True
+                if isinstance(self._state, LegacyCleaning):
+                    self._transition_locked(
+                        Unknown(
+                            gate=LifecycleGate.LEGACY,
+                            unmanaged_tainted=True,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=None,
+                            last_mode=self._state.last_mode,
+                            last_reset=None,
+                        )
+                    )
             raise
         async with self._lock:
-            self._phase = "normal"
-            self._generation = None
-            self._generation_open = False
-            self._unmanaged_tainted = True
-        return {"ok": True, "unloaded": count}
+            if isinstance(self._state, LegacyCleaning):
+                self._transition_locked(
+                    LegacyIdle(
+                        unmanaged_tainted=True,
+                        identity=self._state.identity,
+                        control_epoch=self._state.control_epoch,
+                        generation=None,
+                        generation_open=False,
+                        last_mode=self._state.last_mode,
+                        last_reset=None,
+                    )
+                )
+        return result
 
-    async def try_idle_unload(self, *, idle_before: float) -> int:
+    async def try_idle_unload(
+        self,
+        pool_id: str | None = None,
+        *,
+        idle_before: float,
+    ) -> int:
+        if pool_id is not None and pool_id not in self._terminal_pool_ids:
+            raise ValueError(f"unknown pool_id: {pool_id!r}")
         async with self._lock:
             if (
-                self._terminal_identity is not None
-                or self._phase != "normal"
+                not isinstance(self._state, (LegacyIdle, EnforceOpen, EnforceIdle))
                 or self._active
             ):
                 return 0
-            snapshot = await self._pool.snapshot()
-            if self._pool_is_active(snapshot) or snapshot["current_size"] == 0:
+            per_pool, snapshot = await self._snapshot_pools()
+            if self._pool_is_active(snapshot):
                 return 0
-            managed = self._generation is not None and not self._unmanaged_tainted
-            self._phase = "unloading"
+            if pool_id is not None:
+                target_snap = per_pool[pool_id]
+                if (
+                    self._pool_is_active(target_snap)
+                    or target_snap["current_size"] == 0
+                ):
+                    return 0
+            elif snapshot["current_size"] == 0:
+                return 0
+            prev_state = self._state
+            if isinstance(prev_state, LegacyIdle):
+                self._transition_locked(
+                    LegacyCleaning(
+                        unmanaged_tainted=prev_state.unmanaged_tainted,
+                        identity=prev_state.identity,
+                        control_epoch=prev_state.control_epoch,
+                        generation=prev_state.generation,
+                        generation_open=prev_state.generation_open,
+                        last_mode=prev_state.last_mode,
+                        last_reset=prev_state.last_reset,
+                        is_idle_unload=True,
+                    )
+                )
+            else:
+                self._transition_locked(
+                    EnforceUnloading(
+                        identity=prev_state.identity,
+                        control_epoch=prev_state.control_epoch,
+                        generation=prev_state.generation or "",
+                        drain=None,
+                        last_mode=prev_state.last_mode,
+                        active_unload=None,
+                        is_idle_unload=True,
+                    )
+                )
+            task = asyncio.create_task(
+                self._execute_idle_unload(
+                    pool_id=pool_id,
+                    idle_before=idle_before,
+                    prev_state=prev_state,
+                )
+            )
+            task.add_done_callback(self._consume_task_result)
+            self._idle_unload_task = task
 
+        # Shield so outer cancellation while awaiting the lock or pool cleanup
+        # never strands the lifecycle in unloading or mislabels a completed unload.
+        return await asyncio.shield(task)
+
+    async def _execute_idle_unload(
+        self,
+        *,
+        pool_id: str | None,
+        idle_before: float,
+        prev_state: LegacyIdle | EnforceOpen | EnforceIdle,
+    ) -> int:
         try:
-            count = await self._pool.unload_idle(idle_before=idle_before)
-        except (Exception, asyncio.CancelledError):
+            if pool_id is not None:
+                count = await self._unload_idle_pool(pool_id, idle_before=idle_before)
+            else:
+                count = await self._unload_idle_pools(idle_before=idle_before)
+        except BaseException:
             async with self._lock:
-                self._phase = "unknown"
-                self._generation_open = False
+                if self._idle_unload_task is asyncio.current_task():
+                    self._idle_unload_task = None
+                if isinstance(self._state, (LegacyCleaning, EnforceUnloading)) and (
+                    self._state.is_idle_unload
+                ):
+                    self._transition_locked(
+                        Unknown(
+                            gate=self._state_gate(self._state),
+                            unmanaged_tainted=(
+                                prev_state.unmanaged_tainted
+                                if isinstance(prev_state, LegacyIdle)
+                                else False
+                            ),
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=prev_state.generation,
+                            last_mode=self._state.last_mode,
+                            last_reset=(
+                                prev_state.last_reset
+                                if isinstance(prev_state, LegacyIdle)
+                                else None
+                            ),
+                        )
+                    )
             raise
+
         async with self._lock:
-            self._phase = "normal"
-            if count:
-                if managed:
-                    self._generation_open = False
+            if self._idle_unload_task is asyncio.current_task():
+                self._idle_unload_task = None
+            if (
+                not isinstance(self._state, (LegacyCleaning, EnforceUnloading))
+                or not self._state.is_idle_unload
+            ):
+                return count
+            _post_per_pool, post_snapshot = await self._snapshot_pools()
+            all_trusted_empty = self._pool_is_trusted_empty(post_snapshot)
+            if isinstance(prev_state, LegacyIdle):
+                managed = (
+                    prev_state.generation is not None
+                    and not prev_state.unmanaged_tainted
+                )
+                if count and all_trusted_empty:
+                    self._transition_locked(
+                        LegacyIdle(
+                            unmanaged_tainted=prev_state.unmanaged_tainted,
+                            identity=prev_state.identity,
+                            control_epoch=prev_state.control_epoch,
+                            generation=prev_state.generation if managed else None,
+                            generation_open=False,
+                            last_mode=prev_state.last_mode,
+                            last_reset=prev_state.last_reset,
+                        )
+                    )
                 else:
-                    self._generation = None
-                    self._generation_open = False
+                    self._transition_locked(prev_state)
+            elif isinstance(prev_state, EnforceOpen):
+                if count and all_trusted_empty:
+                    self._transition_locked(
+                        EnforceIdle(
+                            identity=prev_state.identity,
+                            control_epoch=prev_state.control_epoch,
+                            generation=prev_state.generation,
+                            last_mode=prev_state.last_mode,
+                            last_unload=None,
+                        )
+                    )
+                else:
+                    self._transition_locked(prev_state)
+            else:
+                self._transition_locked(prev_state)
         return count
 
     async def shutdown(self) -> None:
-        if self._shutdown_task is None:
-            self._shutdown_task = asyncio.create_task(self._shutdown_impl())
-            self._shutdown_task.add_done_callback(self._consume_task_result)
-        task = self._shutdown_task
+        async with self._lock:
+            if not isinstance(self._state, (ShuttingDown, Closed)):
+                self._transition_locked(
+                    ShuttingDown(
+                        previous_gate=self._state_gate(self._state),
+                        previous_terminal=isinstance(self._state, _TERMINAL_STATES),
+                        previous_unknown=isinstance(
+                            self._state, (Unknown, TerminalFailed)
+                        ),
+                        terminal_identity=self._state_terminal_identity(self._state),
+                        terminal_task=self._state_terminal_task(self._state),
+                        identity=self._state_identity(self._state),
+                        control_epoch=self._state_control_epoch(self._state),
+                        generation=self._state_generation(self._state),
+                    )
+                )
+            if self._shutdown_task is None:
+                self._shutdown_task = asyncio.create_task(self._shutdown_impl())
+                self._shutdown_task.add_done_callback(self._consume_task_result)
+            task = self._shutdown_task
+
         cancelled = False
         while not task.done():
             try:
@@ -923,50 +1855,125 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
 
     async def _shutdown_impl(self) -> None:
         async with self._lock:
-            terminal_task = self._terminal_task
-            if terminal_task is None:
-                self._phase = "unloading"
-        if terminal_task is not None:
-            await asyncio.shield(terminal_task)
-            async with self._lock:
-                self._phase = "unloading"
-        while True:
-            async with self._lock:
-                if not self._active:
-                    break
-            await asyncio.sleep(0.01)
-        try:
-            await self._pool.shutdown()
-        finally:
-            async with self._lock:
-                self._phase = "normal"
-                self._generation_open = False
+            state = self._state
+            terminal_task = self._state_terminal_task(state)
+            idle_task = self._idle_unload_task
 
-    async def _execute_reset(self, control_epoch: str) -> LifecycleResetResponse:
+        first_error: BaseException | None = None
+        failed = False
         try:
-            count = await self._pool.unload_all(reason="manual", force_cleanup=True)
-            snapshot = await self._pool.snapshot()
+            if terminal_task is not None:
+                try:
+                    await asyncio.shield(terminal_task)
+                except BaseException as exc:
+                    failed = True
+                    if first_error is None:
+                        first_error = exc
+
+            if idle_task is not None and not idle_task.done():
+                try:
+                    await asyncio.shield(idle_task)
+                except BaseException as exc:
+                    failed = True
+                    if first_error is None:
+                        first_error = exc
+
+            while True:
+                async with self._lock:
+                    reap = [t for t in self._reap_tasks if not t.done()]
+                    has_active = bool(self._active)
+                if not has_active and not reap:
+                    break
+                if reap:
+                    await asyncio.gather(
+                        *(asyncio.shield(t) for t in reap),
+                        return_exceptions=True,
+                    )
+                else:
+                    await asyncio.sleep(0.01)
+
+            if self._retire_sessions is not None:
+                try:
+                    await self._retire_sessions()
+                except BaseException as exc:
+                    failed = True
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            try:
+                await self._shutdown_pools()
+            except BaseException as exc:
+                failed = True
+                if first_error is None:
+                    first_error = exc
+            async with self._lock:
+                _per_pool, snapshot = await self._snapshot_pools()
+                pool_unknown = bool(snapshot.get("cleanup_failed"))
+                if isinstance(self._state, ShuttingDown):
+                    self._transition_locked(
+                        Closed(
+                            gate=self._state.previous_gate,
+                            terminal=self._state.previous_terminal,
+                            unknown=(
+                                self._state.previous_unknown or failed or pool_unknown
+                            ),
+                            terminal_identity=self._state.terminal_identity,
+                            terminal_task=self._state.terminal_task,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=self._state.generation,
+                        )
+                    )
+        if first_error is not None:
+            raise first_error
+
+    async def _execute_reset(
+        self,
+        control_epoch: str,
+        bound_identity: BoundLifecycleIdentity,
+    ) -> LifecycleResetResponse:
+        try:
+            if self._retire_sessions is not None:
+                await self._retire_sessions()
+            count = await self._unload_all_pools(reason="manual", force_cleanup=True)
+            per_pool, snapshot = await self._snapshot_pools()
             if not self._pool_is_trusted_empty(snapshot):
                 raise RuntimeError(
                     "full-pool reset did not produce trusted empty state"
                 )
         except BaseException as exc:
             async with self._lock:
-                self._generation = None
-                self._generation_open = False
-                self._unmanaged_tainted = True
-                self._phase = "unknown"
+                if isinstance(self._state, LegacyCleaning):
+                    self._transition_locked(
+                        Unknown(
+                            gate=LifecycleGate.LEGACY,
+                            unmanaged_tainted=True,
+                            identity=bound_identity,
+                            control_epoch=control_epoch,
+                            generation=None,
+                            last_mode=self._state.last_mode,
+                            last_reset=self._state.last_reset,
+                        )
+                    )
             raise LifecycleHTTPError(
                 LifecycleErrorCode.UNLOAD_FAILED,
                 message=str(exc),
             ) from exc
 
         async with self._lock:
-            self._generation = None
-            self._generation_open = False
-            self._unmanaged_tainted = False
-            self._phase = "normal"
-            residency = self._build_residency_locked(snapshot)
+            if isinstance(self._state, LegacyCleaning):
+                self._transition_locked(
+                    LegacyIdle(
+                        unmanaged_tainted=False,
+                        identity=bound_identity,
+                        control_epoch=control_epoch,
+                        generation=None,
+                        generation_open=False,
+                        last_mode=self._state.last_mode,
+                        last_reset=self._state.last_reset,
+                    )
+                )
+            residency = self._build_residency_locked(per_pool, snapshot)
             return LifecycleResetResponse(
                 control_epoch=control_epoch,
                 unloaded=True,
@@ -979,27 +1986,59 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         generation: str,
     ) -> ManagedUnloadResponse:
         try:
-            count = await self._pool.unload_all(reason="manual", force_cleanup=True)
-            snapshot = await self._pool.snapshot()
+            if self._retire_sessions is not None:
+                await self._retire_sessions()
+            count = await self._unload_all_pools(reason="manual", force_cleanup=True)
+            per_pool, snapshot = await self._snapshot_pools()
             if not self._pool_is_trusted_empty(snapshot):
                 raise RuntimeError("managed unload did not produce trusted empty state")
         except BaseException as exc:
             async with self._lock:
-                self._generation_open = False
-                self._phase = "unknown"
+                if isinstance(self._state, EnforceUnloading):
+                    self._transition_locked(
+                        Unknown(
+                            gate=LifecycleGate.ENFORCE,
+                            unmanaged_tainted=False,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=self._state.generation,
+                            last_mode=self._state.last_mode,
+                            last_reset=None,
+                        )
+                    )
             raise LifecycleHTTPError(
                 LifecycleErrorCode.UNLOAD_FAILED,
                 message=str(exc),
             ) from exc
 
         async with self._lock:
-            if self._generation != generation:
-                self._phase = "unknown"
+            if (
+                not isinstance(self._state, EnforceUnloading)
+                or self._state.generation != generation
+            ):
+                if isinstance(self._state, EnforceUnloading):
+                    self._transition_locked(
+                        Unknown(
+                            gate=LifecycleGate.ENFORCE,
+                            unmanaged_tainted=False,
+                            identity=self._state.identity,
+                            control_epoch=self._state.control_epoch,
+                            generation=self._state.generation,
+                            last_mode=self._state.last_mode,
+                            last_reset=None,
+                        )
+                    )
                 raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-            self._generation_open = False
-            self._phase = "normal"
-            self._current_drain = None
-            residency = self._build_residency_locked(snapshot)
+            self._transition_locked(
+                EnforceIdle(
+                    identity=self._state.identity,
+                    control_epoch=self._state.control_epoch,
+                    generation=generation,
+                    last_mode=self._state.last_mode,
+                    last_unload=self._state.active_unload,
+                )
+            )
+            residency = self._build_residency_locked(per_pool, snapshot)
             return ManagedUnloadResponse(
                 generation=generation,
                 unloaded=True,
@@ -1007,21 +2046,46 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
                 residency=residency,
             )
 
-    def _build_residency_locked(self, snapshot: dict[str, Any]) -> BackendResidency:
+    def _build_residency_locked(
+        self,
+        per_pool: Mapping[str, dict[str, Any]],
+        snapshot: dict[str, Any],
+    ) -> BackendResidency:
         builders = int(snapshot["builders"])
         borrowers = int(snapshot["borrowers"])
         gpu_loaded = snapshot["gpu_resident"]
         if gpu_loaded is False and (builders or borrowers):
             gpu_loaded = None
 
-        if self._phase == "unknown" or snapshot["cleanup_failed"]:
+        st = self._state
+        draining = False
+
+        if (
+            isinstance(st, (Unknown, TerminalFailed))
+            or (isinstance(st, Closed) and st.unknown)
+            or snapshot["cleanup_failed"]
+        ):
             state = LifecycleState.UNKNOWN
             gpu_loaded = None
-        elif self._phase == "unloading" or snapshot["cleanup_in_progress"]:
+        elif (
+            isinstance(
+                st,
+                (
+                    LegacyCleaning,
+                    EnforceUnloading,
+                    TerminalUnloading,
+                    ShuttingDown,
+                ),
+            )
+            or snapshot["cleanup_in_progress"]
+        ):
             state = LifecycleState.UNLOADING
             gpu_loaded = None
-        elif self._phase == "draining":
+        elif isinstance(st, (EnforceDraining, TerminalDraining, Terminated)) or (
+            isinstance(st, Closed) and st.terminal
+        ):
             state = LifecycleState.DRAINING
+            draining = True
         elif builders:
             state = LifecycleState.LOADING
         elif snapshot["current_size"]:
@@ -1035,19 +2099,32 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         else:
             state = LifecycleState.UNLOADED
 
-        pool_resident: bool | None
-        if snapshot["current_size"] == 0 and builders == 0 and gpu_loaded is False:
-            pool_resident = False
-        else:
-            pool_resident = gpu_loaded
+        pools_residency: dict[str, PoolResidency] = {}
+        for pid, ps in per_pool.items():
+            p_builders = int(ps["builders"])
+            p_borrowers = int(ps["borrowers"])
+            p_gpu = ps["gpu_resident"]
+            if p_gpu is False and (p_builders or p_borrowers):
+                p_gpu = None
+            if (
+                state in {LifecycleState.UNKNOWN, LifecycleState.UNLOADING}
+                or ps["cleanup_failed"]
+                or ps["cleanup_in_progress"]
+            ):
+                p_resident: bool | None = None
+            elif ps["current_size"] == 0 and p_builders == 0 and p_gpu is False:
+                p_resident = False
+            else:
+                p_resident = p_gpu
+            pools_residency[pid] = PoolResidency(
+                resident=p_resident,
+                device=ps["device"],
+                provider=ps.get("provider"),
+            )
+
         evictable = (
             self._evictable_verified
-            and self._gate is LifecycleGate.ENFORCE
-            and self._identity is not None
-            and self._generation is not None
-            and self._generation_open
-            and not self._unmanaged_tainted
-            and self._phase == "normal"
+            and isinstance(st, EnforceOpen)
             and state is LifecycleState.RESIDENT
             and gpu_loaded is True
         )
@@ -1057,37 +2134,38 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             active_requests=len(self._active),
             builders=builders,
             borrowers=borrowers,
-            draining=self._phase == "draining",
+            draining=draining,
             evictable=evictable,
-            generation=self._generation,
-            pools={
-                "models": PoolResidency(
-                    resident=pool_resident,
-                    device=snapshot["device"],
-                    provider=None,
-                )
-            },
+            generation=self._state_generation(st),
+            pools=pools_residency,
             boot_id=self._boot_id,
-            lifecycle_gate=self._gate,
-            control_epoch=self._control_epoch,
-            identity=self._identity,
+            lifecycle_gate=self._state_gate(st),
+            control_epoch=self._state_control_epoch(st),
+            identity=self._state_identity(st),
         )
 
-    def _mode_response_locked(self, snapshot: dict[str, Any]) -> LifecycleModeResponse:
-        assert self._control_epoch is not None
+    def _mode_response_locked(
+        self,
+        per_pool: Mapping[str, dict[str, Any]],
+        snapshot: dict[str, Any],
+    ) -> LifecycleModeResponse:
+        epoch = self._state_control_epoch(self._state)
+        assert epoch is not None
         return LifecycleModeResponse(
-            gate=self._gate,
-            control_epoch=self._control_epoch,
-            residency=self._build_residency_locked(snapshot),
+            gate=self._state_gate(self._state),
+            control_epoch=epoch,
+            residency=self._build_residency_locked(per_pool, snapshot),
         )
 
     def _drain_response_locked(
         self,
+        per_pool: Mapping[str, dict[str, Any]],
         snapshot: dict[str, Any],
         *,
         draining: bool,
     ) -> DrainTransitionResponse:
-        assert self._generation is not None
+        gen = self._state_generation(self._state)
+        assert gen is not None
         active_requests = len(self._active)
         ready = (
             draining
@@ -1096,29 +2174,12 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             and snapshot["borrowers"] == 0
         )
         return DrainTransitionResponse(
-            generation=self._generation,
+            generation=gen,
             draining=draining,
             active_requests=active_requests,
             ready_to_unload=ready,
-            residency=self._build_residency_locked(snapshot),
+            residency=self._build_residency_locked(per_pool, snapshot),
         )
-
-    async def _adopt_or_match_generation_locked(self, generation: str) -> None:
-        if generation == self._generation:
-            if not self._generation_open:
-                raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-            return
-        if self._generation is not None and int(generation) <= int(self._generation):
-            raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-        snapshot = await self._pool.snapshot()
-        if (
-            self._active
-            or self._unmanaged_tainted
-            or not self._pool_is_trusted_empty(snapshot)
-        ):
-            raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_CONFLICT)
-        self._generation = generation
-        self._generation_open = True
 
     def _transition_claims(
         self,
@@ -1173,7 +2234,8 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
         if claims.scope is not scope or claims.boot_id != self._boot_id:
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
-        if self._identity is not None and not self._identity_matches(claims):
+        current_id = self._state_identity(self._state)
+        if current_id is not None and not self._identity_matches(claims):
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
 
     def _validate_bound_claim_locked(
@@ -1181,12 +2243,13 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         claims: AdmissionTokenClaims,
         scope: AdmissionScope,
     ) -> None:
+        current_id = self._state_identity(self._state)
         if (
             claims.scope is not scope
             or claims.boot_id != self._boot_id
-            or self._identity is None
+            or current_id is None
             or not self._identity_matches(claims)
-            or claims.control_epoch != self._control_epoch
+            or claims.control_epoch != self._state_control_epoch(self._state)
         ):
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
 
@@ -1195,7 +2258,7 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         claims: AdmissionTokenClaims,
         scope: AdmissionScope,
     ) -> None:
-        if self._gate is not LifecycleGate.ENFORCE:
+        if self._state_gate(self._state) is not LifecycleGate.ENFORCE:
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
         self._validate_bound_claim_locked(claims, scope)
 
@@ -1207,18 +2270,21 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
         if claims.generation != generation:
             raise LifecycleHTTPError(LifecycleErrorCode.GENERATION_MISMATCH)
 
-    def _bind_identity_locked(self, claims: AdmissionTokenClaims) -> None:
+    def _bound_identity_from_claims(
+        self,
+        claims: AdmissionTokenClaims,
+    ) -> BoundLifecycleIdentity:
         identity = BoundLifecycleIdentity(
             backend_registry_id=claims.backend_registry_id,
             gpu_resource_id=claims.gpu_resource_id,
         )
-        if self._identity is None:
-            self._identity = identity
-        elif self._identity != identity:
+        current = self._state_identity(self._state)
+        if current is not None and current != identity:
             raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED)
+        return identity
 
     def _identity_matches(self, claims: AdmissionTokenClaims) -> bool:
-        return self._identity == BoundLifecycleIdentity(
+        return self._state_identity(self._state) == BoundLifecycleIdentity(
             backend_registry_id=claims.backend_registry_id,
             gpu_resource_id=claims.gpu_resource_id,
         )
@@ -1297,4 +2363,23 @@ class ManagedGpuLifecycle(TerminalDrainMixin):
             task.exception()
 
 
-__all__ = ["WorkloadOperation", "ManagedGpuLifecycle"]
+__all__ = [
+    "Closed",
+    "EnforceDraining",
+    "EnforceIdle",
+    "EnforceOpen",
+    "EnforceUnloading",
+    "LIFECYCLE_TRANSITIONS",
+    "LegacyCleaning",
+    "LegacyIdle",
+    "LifecyclePool",
+    "LifecycleStateVariant",
+    "ManagedGpuLifecycle",
+    "ShuttingDown",
+    "TerminalDraining",
+    "TerminalFailed",
+    "TerminalUnloading",
+    "Terminated",
+    "Unknown",
+    "WorkloadOperation",
+]

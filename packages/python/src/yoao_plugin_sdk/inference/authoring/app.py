@@ -59,13 +59,11 @@ def create_detection_app(
 ) -> FastAPI:
     """Compose one process, one pool, and one lifecycle around a provider."""
 
-    def build(key: str) -> BuildArtifact:
-        identity = json.loads(key)
-        if identity["kind"] == "builtin":
-            name = identity["name"]
-            model = provider.load(name, config.device, config.catalog[name])
-        else:
-            ref = identity["ref"]
+    def resolve_managed(identity_obj: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        if config.managed_store is None:
+            raise HTTPException(409, "Managed models are not configured")
+        ref = identity_obj["ref"]
+        try:
             path, receipt = config.managed_store.resolve(
                 ref["model_version_id"], ref["sha256"]
             )
@@ -77,10 +75,32 @@ def create_detection_app(
                 raise ValueError("installed model identity changed")
             runtime = actual.get("inference_runtime")
             if (
-                runtime != identity["runtime"]
-                or receipt_digest(actual) != identity["receipt_digest"]
+                runtime != identity_obj["runtime"]
+                or receipt_digest(actual) != identity_obj["receipt_digest"]
             ):
                 raise ValueError("installed model runtime changed")
+            return path, receipt
+        except HTTPException:
+            raise
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def preflight(key: str) -> None:
+        identity_obj = json.loads(key)
+        if identity_obj["kind"] == "builtin":
+            if identity_obj["name"] not in config.catalog:
+                raise HTTPException(422, "Unsupported model variant")
+            return
+        resolve_managed(identity_obj)
+
+    def build(key: str) -> BuildArtifact:
+        identity_obj = json.loads(key)
+        if identity_obj["kind"] == "builtin":
+            name = identity_obj["name"]
+            model = provider.load(name, config.device, config.catalog[name])
+        else:
+            ref = identity_obj["ref"]
+            path, receipt = resolve_managed(identity_obj)
             model = provider.load(
                 "trained:" + ref["model_version_id"],
                 config.device,
@@ -99,6 +119,7 @@ def create_detection_app(
         lambda: None,
         cleanup_attachments=close_models,
         device_of=lambda _: config.device,
+        preflight=preflight,
         pool_name="models",
     )
     lifecycle = ManagedGpuLifecycle(
@@ -368,16 +389,33 @@ def create_detection_app(
     async def install(request: Request):
         if config.managed_store is None:
             raise HTTPException(404, "Managed models are not configured")
+        operation = await lifecycle.begin_maintenance()
         try:
-            body = config.install_request_model.model_validate(await request.json())
-            return config.runtime_receipt(await config.managed_store.install(body))
-        except ValidationError as exc:
-            raise HTTPException(
-                422,
-                detail=exc.errors(
-                    include_url=False, include_input=False, include_context=False
-                ),
-            ) from exc
+            try:
+                body = config.install_request_model.model_validate(await request.json())
+            except ValidationError as exc:
+                raise HTTPException(
+                    422,
+                    detail=exc.errors(
+                        include_url=False, include_input=False, include_context=False
+                    ),
+                ) from exc
+            install_task = asyncio.create_task(config.managed_store.install(body))
+            track(operation, install_task)
+            try:
+                installed = await asyncio.shield(install_task)
+            except asyncio.CancelledError:
+                while not install_task.done():
+                    try:
+                        await asyncio.shield(install_task)
+                    except asyncio.CancelledError:
+                        pass
+                    except BaseException:
+                        break
+                raise
+            return config.runtime_receipt(installed)
+        finally:
+            await operation.close()
 
     @app.get("/managed-models/{version_id}")
     async def receipt(version_id: str):

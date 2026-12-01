@@ -1,4 +1,4 @@
-"""ML backend 运行时共享无状态叶子函数。"""
+"""ML backend 运行时共享无状态叶子函数与显式生命周期底座。"""
 
 from yoao_plugin_sdk.inference.runtime.config import deployment_verified_flag
 from yoao_plugin_sdk.inference.runtime.device import (
@@ -15,32 +15,95 @@ from yoao_plugin_sdk.inference.runtime.gpu import (
     physical_gpu_identity,
     validate_single_gpu_device_set,
 )
+from yoao_plugin_sdk.inference.runtime.gpu_lifecycle import (
+    LIFECYCLE_TRANSITIONS,
+    Closed,
+    EnforceDraining,
+    EnforceIdle,
+    EnforceOpen,
+    EnforceUnloading,
+    LegacyCleaning,
+    LegacyIdle,
+    LifecyclePool,
+    LifecycleStateVariant,
+    ManagedGpuLifecycle,
+    ShuttingDown,
+    TerminalDraining,
+    Terminated,
+    TerminalFailed,
+    TerminalUnloading,
+    Unknown,
+    WorkloadOperation,
+)
 from yoao_plugin_sdk.inference.runtime.image import fetch_image
 from yoao_plugin_sdk.inference.runtime.lifecycle_evidence import (
     artifact_evidence,
     build_managed_lifecycle_evidence,
 )
-from yoao_plugin_sdk.inference.runtime.lifecycle_validation import exercise_lifecycle_fault_matrix
+from yoao_plugin_sdk.inference.runtime.lifecycle_validation import (
+    exercise_lifecycle_fault_matrix,
+)
 from yoao_plugin_sdk.inference.runtime.managed_pool import (
+    BUILD_STAGE_TRANSITIONS,
+    POOL_TRANSITIONS,
     BuildArtifact,
+    BuildStage,
     ManagedBuildTimeout,
     ManagedLruPool,
     ManagedPoolBusyError,
+    PoolPhase,
     ResourceLease,
+    run_blocking_until_complete,
 )
-from yoao_plugin_sdk.inference.runtime.versions import versions_payload
 from yoao_plugin_sdk.inference.runtime.tracker_sessions import (
+    MANAGER_TRANSITIONS,
+    OWNED_CLEANUP_TRANSITIONS,
+    SESSION_TRANSITIONS,
+    ManagerPhase,
+    OwnedCleanupPhase,
+    SessionPhase,
     TrackerSessionLost,
     TrackerSessionManager,
 )
+from yoao_plugin_sdk.inference.runtime.versions import versions_payload
 
 __all__ = [
+    "BUILD_STAGE_TRANSITIONS",
     "BuildArtifact",
+    "BuildStage",
+    "Closed",
     "DeviceUnavailableError",
+    "EnforceDraining",
+    "EnforceIdle",
+    "EnforceOpen",
+    "EnforceUnloading",
+    "LIFECYCLE_TRANSITIONS",
+    "LegacyCleaning",
+    "LegacyIdle",
+    "LifecyclePool",
+    "LifecycleStateVariant",
+    "MANAGER_TRANSITIONS",
     "ManagedBuildTimeout",
+    "ManagedGpuLifecycle",
     "ManagedLruPool",
     "ManagedPoolBusyError",
+    "ManagerPhase",
+    "OWNED_CLEANUP_TRANSITIONS",
+    "OwnedCleanupPhase",
+    "POOL_TRANSITIONS",
+    "PoolPhase",
     "ResourceLease",
+    "SESSION_TRANSITIONS",
+    "SessionPhase",
+    "ShuttingDown",
+    "TerminalDraining",
+    "TerminalFailed",
+    "TerminalUnloading",
+    "Terminated",
+    "TrackerSessionLost",
+    "TrackerSessionManager",
+    "Unknown",
+    "WorkloadOperation",
     "artifact_evidence",
     "build_managed_lifecycle_evidence",
     "deployment_verified_flag",
@@ -54,8 +117,7 @@ __all__ = [
     "latch_cpu",
     "physical_gpu_identity",
     "require_gpu_device",
+    "run_blocking_until_complete",
     "validate_single_gpu_device_set",
     "versions_payload",
-    "TrackerSessionLost",
-    "TrackerSessionManager",
 ]
