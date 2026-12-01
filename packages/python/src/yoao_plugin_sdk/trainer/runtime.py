@@ -293,10 +293,13 @@ def _read_last_jsonl_line(path: Path) -> str | None:
             return None
         end = size
         stream.seek(end - 1)
-        if stream.read(1) == b"\n":
-            end -= 1
-            if end == 0:
-                raise ValueError(f"Corrupted events log {path}: empty trailing line")
+        if stream.read(1) != b"\n":
+            raise ValueError(
+                f"Corrupted events log {path}: last line is missing trailing newline"
+            )
+        end -= 1
+        if end == 0:
+            raise ValueError(f"Corrupted events log {path}: empty trailing line")
         pos = end
         chunks: list[bytes] = []
         while pos > 0:
@@ -567,7 +570,7 @@ class CheckpointSlotStore:
         self.output_dir = Path(output_dir)
         self.extension = extension
         self.metadata_filename = metadata_filename
-        self._slot_name_re = re.compile(rf"^checkpoint-(\d{{4}}){re.escape(extension)}$")
+        self._slot_name_re = re.compile(rf"^checkpoint-([0-9]{{1,4}}){re.escape(extension)}$")
         self._state: CheckpointSlotState | None = self._recover_state_from_disk()
         self._cleanup_orphans()
 
@@ -625,9 +628,15 @@ class CheckpointSlotStore:
         for entry in self.output_dir.iterdir():
             if entry.name == committed_name:
                 continue
-            if entry.name.startswith("checkpoint-") and entry.name.endswith(self.extension):
-                if entry.is_symlink() or entry.is_file():
-                    entry.unlink(missing_ok=True)
+            is_orphan_slot = (
+                entry.name.startswith("checkpoint-")
+                and entry.name.endswith(self.extension)
+            )
+            is_orphan_tmp = entry.name.startswith(".tmp-ckpt-")
+            if (is_orphan_slot or is_orphan_tmp) and (
+                entry.is_symlink() or entry.is_file()
+            ):
+                entry.unlink(missing_ok=True)
 
     @property
     def state(self) -> CheckpointSlotState | None:

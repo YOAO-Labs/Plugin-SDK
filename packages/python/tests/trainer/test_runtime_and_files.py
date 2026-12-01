@@ -694,11 +694,16 @@ def test_event_emitter_disk_recovery_corruption_concurrency_and_seal(tmp_path: P
     assert emitter2.seq == 4
     assert len(emitter2.path.read_text(encoding="utf-8").splitlines()) == 4
 
-    # Corrupted / truncated trailing line fails fast on init.
+    # Corrupted / truncated trailing line or missing trailing newline fails fast on init.
     corrupt_path = tmp_path / "corrupt.jsonl"
-    corrupt_path.write_text(lines[0] + '\n{"seq":2,"kind":"epoc', encoding="utf-8")
+    corrupt_path.write_text(lines[0] + '\n{"seq":2,"kind":"epoc\n', encoding="utf-8")
     with pytest.raises(ValueError, match="Corrupted"):
         EventEmitter(corrupt_path)
+
+    unterminated_path = tmp_path / "unterminated.jsonl"
+    unterminated_path.write_text(lines[0], encoding="utf-8")
+    with pytest.raises(ValueError, match="trailing newline"):
+        EventEmitter(unterminated_path)
 
     trailing_blank = tmp_path / "blank-tail.jsonl"
     trailing_blank.write_text(lines[0] + "\n\n", encoding="utf-8")
@@ -741,15 +746,17 @@ def test_event_emitter_disk_recovery_corruption_concurrency_and_seal(tmp_path: P
 def test_checkpoint_slot_store_crash_recovery_orphan_cleanup_and_monotonic_epoch(
     tmp_path: Path,
 ) -> None:
-    # 1. Crash on epoch 1 before checkpoint.json is written leaves orphan checkpoint-0001.pt.
+    # 1. Crash on epoch 1 before checkpoint.json is written leaves orphan checkpoint-0001.pt and .tmp-ckpt-*.
     first_dir = tmp_path / "crash-ep1"
     first_dir.mkdir()
     (first_dir / "checkpoint-0001.pt").write_bytes(b"uncommitted-ep1")
     (first_dir / "checkpoint-staging.pt").write_bytes(b"legacy-staging")
+    (first_dir / ".tmp-ckpt-abandoned").write_bytes(b"sigkill-temp")
     recovered_empty = CheckpointSlotStore(first_dir)
     assert recovered_empty.state is None
     assert not (first_dir / "checkpoint-0001.pt").exists()
     assert not (first_dir / "checkpoint-staging.pt").exists()
+    assert not (first_dir / ".tmp-ckpt-abandoned").exists()
     ep1_new = recovered_empty.commit_via_writer(1, lambda s: s.write(b"fresh-ep1"))
     assert ep1_new["epoch"] == 1
     assert (first_dir / "checkpoint-0001.pt").read_bytes() == b"fresh-ep1"
