@@ -435,7 +435,6 @@ class DemoTrainerPlugin:
                 compatible_serving_runtimes=[{{"device": "cpu", "framework": FRAMEWORK_ID}}],
             ),
         )
-        atomic_write_json(output_dir / "result.json", receipt)
         return receipt
 
     def preview(
@@ -494,7 +493,7 @@ import json
 from pathlib import Path
 import uuid
 
-from demo_trainer import ARCHITECTURE_ID, FRAMEWORK_ID, DemoTrainerPlugin
+from demo_trainer import ARCHITECTURE_ID, FRAMEWORK_ID, DemoTrainerPlugin, main
 from yoao_plugin_sdk.trainer import (
     POLICY_DIGEST,
     TRAINER_PROTOCOL_VERSION,
@@ -584,8 +583,14 @@ def test_demo_trainer_describe_validate_train_and_preview(tmp_path: Path) -> Non
     )
     receipt = plugin.train(spec, out)
     assert receipt.status == "succeeded"
-    assert (out / "result.json").is_file()
+    assert not (out / "result.json").exists()
     assert (out / "input-membership.json").is_file()
+
+    cli_spec_path = tmp_path / "train-spec.json"
+    cli_spec_path.write_text(spec.model_dump_json(), encoding="utf-8")
+    cli_out = tmp_path / "cli-out"
+    assert main(["train", "--spec", str(cli_spec_path), "--output", str(cli_out)]) == 0
+    assert (cli_out / "result.json").is_file()
 
     preview_spec = PreviewSpecV1(
         protocol_version=TRAINER_PROTOCOL_VERSION,

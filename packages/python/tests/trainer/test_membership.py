@@ -13,6 +13,7 @@ from yoao_plugin_sdk.trainer import (
     InputMembership,
     InputMembershipResult,
     InputMismatchError,
+    MembershipPhase,
     contract_for,
     has_member_identities,
     member_records,
@@ -338,3 +339,158 @@ def test_input_membership_non_strict_rejects_missing_split_partial_task_id_and_o
     with pytest.raises(InputMismatchError, match="limit"):
         tracker.observe("train", ["images/train/t0.jpg"] * (MAX_MEMBERS + 1))
     assert resolve_calls == 0
+
+
+def test_input_membership_eager_identity_validation_in_init(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "dataset"
+    output_dir = tmp_path / "output"
+    manifest = _manifest_with_identities()
+    _create_files(dataset_dir, manifest)
+
+    # Missing identity fields when manifest also omits them fails immediately in __init__.
+    no_id_manifest = dict(manifest)
+    no_id_manifest.pop("dataset_id")
+    no_id_manifest.pop("dataset_sha256")
+    with pytest.raises(InputMismatchError, match="dataset_id"):
+        InputMembership(
+            dataset_dir=dataset_dir,
+            output_dir=output_dir,
+            manifest=no_id_manifest,
+            run_id="run-1",
+            attempt_id="attempt-1",
+            config_digest=DIGEST_D,
+            require_identities=True,
+        )
+
+    # Non-canonical explicit dataset_id / dataset_sha256 rejected in __init__ even with valid manifest/fallback.
+    for bad_id in ("", "not-a-uuid", str(uuid.uuid4()).upper(), "A" * 64, "a" * 63):
+        with pytest.raises(InputMismatchError, match="dataset_id"):
+            InputMembership(
+                dataset_dir=dataset_dir,
+                output_dir=output_dir,
+                manifest=manifest,
+                run_id="run-1",
+                attempt_id="attempt-1",
+                config_digest=DIGEST_D,
+                dataset_snapshot_digest=DIGEST_C,
+                dataset_id=bad_id,
+                dataset_sha256=DIGEST_C,
+            )
+
+    for bad_sha in ("", "not-a-sha", "A" * 64, "a" * 63, str(uuid.uuid4())):
+        with pytest.raises(InputMismatchError, match="dataset_sha256"):
+            InputMembership(
+                dataset_dir=dataset_dir,
+                output_dir=output_dir,
+                manifest=manifest,
+                run_id="run-1",
+                attempt_id="attempt-1",
+                config_digest=DIGEST_D,
+                dataset_snapshot_digest=DIGEST_C,
+                dataset_id=manifest["dataset_id"],
+                dataset_sha256=bad_sha,
+            )
+
+    # Bad manifest identity rejected when explicit args are omitted.
+    bad_manifest = {**manifest, "dataset_id": "bad-manifest-id"}
+    with pytest.raises(InputMismatchError, match="dataset_id"):
+        InputMembership(
+            dataset_dir=dataset_dir,
+            output_dir=output_dir,
+            manifest=bad_manifest,
+            run_id="run-1",
+            attempt_id="attempt-1",
+            config_digest=DIGEST_D,
+            dataset_snapshot_digest=DIGEST_C,
+        )
+
+    # Bad snapshot digest fallback rejected when manifest omits identity fields.
+    with pytest.raises(InputMismatchError, match="dataset_id"):
+        InputMembership(
+            dataset_dir=dataset_dir,
+            output_dir=output_dir,
+            manifest=no_id_manifest,
+            run_id="run-1",
+            attempt_id="attempt-1",
+            config_digest=DIGEST_D,
+            dataset_snapshot_digest="NOT-HEX",
+        )
+
+    # Strict 64-char lowercase hex dataset_id fallback is accepted.
+    tracker_hex = InputMembership(
+        dataset_dir=dataset_dir,
+        output_dir=output_dir,
+        manifest=no_id_manifest,
+        run_id="run-1",
+        attempt_id="attempt-1",
+        config_digest=DIGEST_D,
+        dataset_id=DIGEST_A,
+        dataset_sha256=DIGEST_B,
+    )
+    assert tracker_hex.phase is MembershipPhase.OBSERVING
+
+
+def test_input_membership_phase_sealing_and_proof_immutability(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "dataset"
+    output_dir = tmp_path / "output"
+    manifest = _manifest_with_identities()
+    _create_files(dataset_dir, manifest)
+
+    tracker = InputMembership(
+        dataset_dir=dataset_dir,
+        output_dir=output_dir,
+        manifest=manifest,
+        run_id="run-1",
+        attempt_id="attempt-1",
+        config_digest=DIGEST_D,
+        dataset_id=manifest["dataset_id"],
+        dataset_sha256=manifest["dataset_sha256"],
+    )
+    assert tracker.phase is MembershipPhase.OBSERVING
+    tracker.observe("train", ["images/train/t0.jpg", "images/train/t1.jpg"])
+    tracker.observe("val", ["images/val/v0.jpg"])
+
+    first_res = tracker.complete()
+    assert isinstance(first_res, InputMembershipResult)
+    assert tracker.phase is MembershipPhase.COMPLETED
+
+    # Calling observe() after complete() is rejected.
+    with pytest.raises(InputMismatchError, match="completed"):
+        tracker.observe("val", ["images/val/v0.jpg"])
+
+    # External mutation of returned proof or internal tracker.members must not pollute the sealed proof.
+    original_written = json.loads(first_res.path.read_text(encoding="utf-8"))
+    first_res.proof["run_id"] = "tampered-run"
+    first_res.proof["members"]["train"].append(
+        {"task_id": str(uuid.uuid4()), "member_digest": DIGEST_A}
+    )
+    tracker.members["train"].clear()
+
+    second_res = tracker.complete()
+    assert isinstance(second_res, InputMembershipResult)
+    assert second_res.proof == original_written
+    assert len(second_res.proof["members"]["train"]) == 2
+    assert second_res.proof["run_id"] == "run-1"
+
+    # Non-identity mode also seals on complete() and rejects further observe().
+    no_id_dir = tmp_path / "dataset-noid"
+    no_id_manifest = {
+        "samples": [_sample("train", "t0"), _sample("val", "v0")]
+    }
+    _create_files(no_id_dir, no_id_manifest)
+    tracker_noid = InputMembership(
+        dataset_dir=no_id_dir,
+        output_dir=tmp_path / "out-noid",
+        manifest=no_id_manifest,
+        run_id="run-1",
+        attempt_id="attempt-1",
+        config_digest=DIGEST_D,
+        require_identities=False,
+    )
+    assert tracker_noid.phase is MembershipPhase.OBSERVING
+    tracker_noid.observe("train", ["images/train/t0.jpg"])
+    tracker_noid.observe("val", ["images/val/v0.jpg"])
+    assert tracker_noid.complete() is None
+    assert tracker_noid.phase is MembershipPhase.COMPLETED
+    with pytest.raises(InputMismatchError, match="completed"):
+        tracker_noid.observe("train", ["images/train/t0.jpg"])

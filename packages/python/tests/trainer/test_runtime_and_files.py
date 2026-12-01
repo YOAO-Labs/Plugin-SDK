@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import signal
 import stat
 import sys
+import threading
 import types
 from typing import Any
 
@@ -15,12 +17,18 @@ from pydantic import ValidationError
 from yoao_plugin_sdk.trainer import (
     SUPERVISOR_OWNED_ARTIFACTS,
     TRAINER_PROTOCOL_VERSION,
+    AttemptPhase,
+    AttemptPhaseGuard,
+    CheckpointSlotState,
     CheckpointSlotStore,
     DatasetContractError,
+    EmitterState,
     EventEmitter,
     InputMismatchError,
     NativeConfigurationMismatch,
     NativeRuntimeMismatch,
+    ResumeProgressGuard,
+    RunPhase,
     TrainArtifactV1,
     TrainerError,
     TrainEventV1,
@@ -101,11 +109,12 @@ def test_immutable_copy_idempotency_conflict_and_cleanup(
     assert dst.read_bytes() == b"payload-a"
 
     def _boom(_src: str, _dst: Path) -> None:
-        raise RuntimeError("replace failed")
+        raise RuntimeError("publish failed")
 
-    monkeypatch.setattr(os, "replace", _boom)
+    publish_op = "link" if (os.name == "posix" and hasattr(os, "link")) else "replace"
+    monkeypatch.setattr(os, publish_op, _boom)
     dst_new = tmp_path / "out" / "other.pt"
-    with pytest.raises(RuntimeError, match="replace failed"):
+    with pytest.raises(RuntimeError, match="publish failed"):
         immutable_copy(src_a, dst_new)
     assert not dst_new.exists()
     assert not list(dst_new.parent.glob(".tmp-*"))
@@ -541,7 +550,408 @@ def test_run_with_signal_receipt_reentrant_sigterm_stale_receipt_and_partial_sig
     monkeypatch.setattr(signal, "signal", _reject_sigint)
     out_partial = tmp_path / "out-partial-sig"
     assert run_with_signal_receipt(spec_path, out_partial, _run_fresh) == 0
-    # SIGINT was attempted once during install and never touched again during finally cleanup.
+    # SIGINT was attempted once during install and never touched again;
+    # SIGTERM was installed, ignored before receipt persistence, and restored in finally.
     assert calls.count(signal.SIGINT) == 1
-    assert calls.count(signal.SIGTERM) == 2
+    assert calls.count(signal.SIGTERM) == 3
     assert signal.getsignal(signal.SIGTERM) is before_sigterm
+
+
+def test_run_with_signal_receipt_shields_sigterm_during_success_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_sample_spec(tmp_path / "dataset")), encoding="utf-8")
+    out_dir = tmp_path / "out-shield-success"
+    before_sigterm = signal.getsignal(signal.SIGTERM)
+    before_sigint = signal.getsignal(signal.SIGINT)
+
+    real_atomic_write_json = runtime_mod.atomic_write_json
+    injected = {"count": 0}
+
+    def _inject_during_write(path: Any, payload: Any, **kwargs: Any) -> None:
+        injected["count"] += 1
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGINT)
+        real_atomic_write_json(path, payload, **kwargs)
+
+    monkeypatch.setattr(runtime_mod, "atomic_write_json", _inject_during_write)
+
+    def _run_ok(spec: TrainSpecV1, output_dir: Path, sp: Path) -> TrainReceiptV1:
+        weights = output_dir / "best.pt"
+        weights.write_bytes(b"final-weights")
+        return TrainReceiptV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            status="succeeded",
+            artifacts=[build_artifact_entry("weights", weights)],
+        )
+
+    assert run_with_signal_receipt(spec_path, out_dir, _run_ok) == 0
+    assert injected["count"] == 1
+    assert signal.getsignal(signal.SIGTERM) is before_sigterm
+    assert signal.getsignal(signal.SIGINT) is before_sigint
+    receipt = TrainReceiptV1.model_validate_json(
+        (out_dir / "result.json").read_text(encoding="utf-8")
+    )
+    assert receipt.status == "succeeded"
+    assert len(receipt.artifacts) == 1 and receipt.artifacts[0].filename == "best.pt"
+
+
+def test_run_with_signal_receipt_double_sigterm_preserves_plugin_finally_cleanup(
+    tmp_path: Path,
+) -> None:
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_sample_spec(tmp_path / "dataset")), encoding="utf-8")
+    out_dir = tmp_path / "out-double-sigterm"
+    before_sigterm = signal.getsignal(signal.SIGTERM)
+    before_sigint = signal.getsignal(signal.SIGINT)
+    cleanup_steps: list[str] = []
+
+    def _run_with_cleanup(spec: TrainSpecV1, output_dir: Path, sp: Path) -> TrainReceiptV1:
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise AssertionError("unreachable")
+        finally:
+            cleanup_steps.append("entered")
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            cleanup_steps.append("completed")
+
+    assert run_with_signal_receipt(spec_path, out_dir, _run_with_cleanup) == 130
+    assert cleanup_steps == ["entered", "completed"]
+    assert signal.getsignal(signal.SIGTERM) is before_sigterm
+    assert signal.getsignal(signal.SIGINT) is before_sigint
+    receipt = TrainReceiptV1.model_validate_json(
+        (out_dir / "result.json").read_text(encoding="utf-8")
+    )
+    assert receipt.status == "cancelled"
+
+
+def test_run_with_signal_receipt_rejects_non_receipt_and_logs_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_sample_spec(tmp_path / "dataset")), encoding="utf-8")
+
+    for bad_return in (None, 0, True, {"status": "succeeded"}):
+        out_dir = tmp_path / f"out-bad-{type(bad_return).__name__}"
+        capsys.readouterr()
+        rc = run_with_signal_receipt(
+            spec_path,
+            out_dir,
+            lambda _s, _o, _sp, val=bad_return: val,  # type: ignore[arg-type,return-value]
+        )
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "invalid_receipt" in err
+        receipt = TrainReceiptV1.model_validate_json(
+            (out_dir / "result.json").read_text(encoding="utf-8")
+        )
+        assert receipt.status == "failed"
+        assert receipt.failure_code == "invalid_receipt"
+
+    def _boom_write(path: Any, payload: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runtime_mod, "atomic_write_json", _boom_write)
+    capsys.readouterr()
+    rc_write_fail = run_with_signal_receipt(
+        spec_path,
+        tmp_path / "out-write-fail",
+        lambda _s, _o, _sp: TrainReceiptV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            status="succeeded",
+            artifacts=[],
+        ),
+    )
+    assert rc_write_fail == 1
+    assert "disk full" in capsys.readouterr().err
+
+
+def test_event_emitter_disk_recovery_corruption_concurrency_and_seal(tmp_path: Path) -> None:
+    emitter1 = EventEmitter(tmp_path)
+    assert emitter1.state is EmitterState.OPEN
+    assert emitter1.sealed is False
+    emitter1.phase("preparing")
+    emitter1.epoch(epoch=1, total_epochs=3, metrics={"loss": 0.5})
+    emitter1.checkpoint(epoch=1, total_epochs=3, filename="checkpoint-0001.pt", sha256=DIGEST_A)
+    assert emitter1.seq == 3
+
+    # Re-instantiating on the same directory continues strictly monotonically from seq=3.
+    emitter2 = EventEmitter(tmp_path)
+    assert emitter2.seq == 3
+    e4 = emitter2.epoch(epoch=2, total_epochs=3, metrics={"loss": 0.3})
+    assert e4.seq == 4
+    lines = emitter2.path.read_text(encoding="utf-8").splitlines()
+    assert [TrainEventV1.model_validate_json(line).seq for line in lines] == [1, 2, 3, 4]
+
+    # Sealing blocks all subsequent events.
+    emitter2.seal()
+    assert emitter2.state is EmitterState.SEALED
+    assert emitter2.sealed is True
+    with pytest.raises(RuntimeError, match="sealed"):
+        emitter2.phase("evaluating")
+    assert emitter2.seq == 4
+    assert len(emitter2.path.read_text(encoding="utf-8").splitlines()) == 4
+
+    # Corrupted / truncated trailing line fails fast on init.
+    corrupt_path = tmp_path / "corrupt.jsonl"
+    corrupt_path.write_text(lines[0] + '\n{"seq":2,"kind":"epoc', encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted"):
+        EventEmitter(corrupt_path)
+
+    trailing_blank = tmp_path / "blank-tail.jsonl"
+    trailing_blank.write_text(lines[0] + "\n\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted"):
+        EventEmitter(trailing_blank)
+
+    # Concurrent multi-thread emission stays strictly monotonic with zero corrupted lines.
+    concurrent_dir = tmp_path / "concurrent-events"
+    concurrent_emitter = EventEmitter(concurrent_dir)
+    worker_count = 4
+    per_worker = 10
+    barrier = threading.Barrier(worker_count)
+    errors: list[BaseException] = []
+
+    def _emit_worker(worker_idx: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(per_worker):
+                concurrent_emitter.progress(
+                    progress=float(step + 1) / float(per_worker),
+                    detail={"worker": worker_idx, "step": step},
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_emit_worker, args=(i,)) for i in range(worker_count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert concurrent_emitter.seq == worker_count * per_worker
+    all_events = [
+        TrainEventV1.model_validate_json(line)
+        for line in concurrent_emitter.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [ev.seq for ev in all_events] == list(range(1, worker_count * per_worker + 1))
+
+
+def test_checkpoint_slot_store_crash_recovery_orphan_cleanup_and_monotonic_epoch(
+    tmp_path: Path,
+) -> None:
+    # 1. Crash on epoch 1 before checkpoint.json is written leaves orphan checkpoint-0001.pt.
+    first_dir = tmp_path / "crash-ep1"
+    first_dir.mkdir()
+    (first_dir / "checkpoint-0001.pt").write_bytes(b"uncommitted-ep1")
+    (first_dir / "checkpoint-staging.pt").write_bytes(b"legacy-staging")
+    recovered_empty = CheckpointSlotStore(first_dir)
+    assert recovered_empty.state is None
+    assert not (first_dir / "checkpoint-0001.pt").exists()
+    assert not (first_dir / "checkpoint-staging.pt").exists()
+    ep1_new = recovered_empty.commit_via_writer(1, lambda s: s.write(b"fresh-ep1"))
+    assert ep1_new["epoch"] == 1
+    assert (first_dir / "checkpoint-0001.pt").read_bytes() == b"fresh-ep1"
+
+    # 2. Crash between Step 1 & 2 on epoch 2 leaves uncommitted checkpoint-0002.pt while checkpoint.json points to epoch 1.
+    run_dir = tmp_path / "crash-ep2"
+    store1 = CheckpointSlotStore(run_dir)
+    rec1 = store1.commit_via_writer(1, lambda s: s.write(b"committed-ep1"))
+    assert isinstance(store1.state, CheckpointSlotState)
+    assert store1.state.epoch == 1
+    (run_dir / "checkpoint-0002.pt").write_bytes(b"stale-uncommitted-ep2")
+
+    store2 = CheckpointSlotStore(run_dir)
+    assert store2.state == CheckpointSlotState(
+        name=rec1["name"],
+        sha256=rec1["sha256"],
+        size_bytes=rec1["size_bytes"],
+        epoch=1,
+    )
+    assert not (run_dir / "checkpoint-0002.pt").exists()
+    assert (run_dir / "checkpoint-0001.pt").is_file()
+
+    # Re-running epoch 2 with seekable writer succeeds with accurate SHA-256 and no staging file.
+    def _seekable_writer(stream: Any) -> None:
+        stream.write(b"XXXX-ep2")
+        stream.seek(0)
+        stream.write(b"GOOD")
+
+    rec2 = store2.commit_via_writer(2, _seekable_writer)
+    assert rec2["epoch"] == 2
+    assert (run_dir / "checkpoint-0002.pt").read_bytes() == b"GOOD-ep2"
+    assert rec2["sha256"] == digest_file(run_dir / "checkpoint-0002.pt")
+    assert not (run_dir / "checkpoint-0001.pt").exists()
+    assert not (run_dir / "checkpoint-staging.pt").exists()
+    assert not list(run_dir.glob(".tmp-ckpt-*"))
+
+    # 3. Monotonic epoch guard rejects regression 2 -> 1 without invoking write_fn.
+    called = False
+
+    def _should_not_run(stream: Any) -> None:
+        nonlocal called
+        called = True
+        stream.write(b"nope")
+
+    with pytest.raises(ValueError, match="regress"):
+        store2.commit_via_writer(1, _should_not_run)
+    assert called is False
+    src_old = tmp_path / "old.pt"
+    src_old.write_bytes(b"old")
+    with pytest.raises(ValueError, match="regress"):
+        store2.commit_file(src_old, 1)
+
+    # Same-epoch identical bytes is idempotent; different bytes is rejected.
+    assert store2.commit_via_writer(2, lambda s: s.write(b"GOOD-ep2")) == rec2
+    with pytest.raises(ValueError, match="different content"):
+        store2.commit_via_writer(2, lambda s: s.write(b"DIFFERENT-ep2"))
+    assert (run_dir / "checkpoint-0002.pt").read_bytes() == b"GOOD-ep2"
+    assert not list(run_dir.glob(".tmp-ckpt-*"))
+
+
+def test_immutable_copy_concurrent_threads_and_hardlink_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Concurrent threads writing DIFFERENT content: exactly one wins, others rejected, no overwrite.
+    dst_conflict = tmp_path / "concurrent-conflict" / "artifact.pt"
+    sources = []
+    for idx in range(6):
+        src = tmp_path / f"src-{idx}.bin"
+        src.write_bytes(f"payload-{idx}".encode("utf-8"))
+        sources.append(src)
+
+    barrier = threading.Barrier(len(sources))
+    successes: list[dict[str, Any]] = []
+    conflicts: list[ValueError] = []
+    lock = threading.Lock()
+
+    def _race_copy(src: Path) -> None:
+        barrier.wait()
+        try:
+            info = immutable_copy(src, dst_conflict)
+            with lock:
+                successes.append(info)
+        except ValueError as exc:
+            with lock:
+                conflicts.append(exc)
+
+    threads = [threading.Thread(target=_race_copy, args=(src,)) for src in sources]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(successes) == 1
+    assert len(conflicts) == len(sources) - 1
+    assert all("different content" in str(exc) for exc in conflicts)
+    assert digest_file(dst_conflict) == successes[0]["sha256"]
+    assert not list(dst_conflict.parent.glob(".tmp-*"))
+
+    # 2. Concurrent threads writing IDENTICAL content: all succeed idempotently.
+    dst_same = tmp_path / "concurrent-same" / "artifact.pt"
+    same_barrier = threading.Barrier(6)
+    same_results: list[dict[str, Any]] = []
+    same_errors: list[BaseException] = []
+
+    def _same_copy() -> None:
+        same_barrier.wait()
+        try:
+            info = immutable_copy(sources[0], dst_same)
+            with lock:
+                same_results.append(info)
+        except BaseException as exc:
+            with lock:
+                same_errors.append(exc)
+
+    same_threads = [threading.Thread(target=_same_copy) for _ in range(6)]
+    for t in same_threads:
+        t.start()
+    for t in same_threads:
+        t.join()
+    assert not same_errors
+    assert len(same_results) == 6
+    assert all(item == same_results[0] for item in same_results)
+    assert not list(dst_same.parent.glob(".tmp-*"))
+
+    # 3. Hardlink-unsupported filesystem fallback (EOPNOTSUPP) still publishes and rejects conflict.
+    def _no_hardlink(_src: str, _dst: Path) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    if hasattr(os, "link"):
+        monkeypatch.setattr(os, "link", _no_hardlink)
+    dst_fb = tmp_path / "fallback" / "artifact.pt"
+    fb_info = immutable_copy(sources[0], dst_fb)
+    assert fb_info["sha256"] == digest_file(sources[0])
+    with pytest.raises(ValueError, match="different content"):
+        immutable_copy(sources[1], dst_fb)
+    assert dst_fb.read_bytes() == b"payload-0"
+
+
+def test_attempt_phase_guard_and_resume_progress_guard(tmp_path: Path) -> None:
+    assert RunPhase.INIT.value == "init"
+    assert RunPhase.TERMINAL.value == "terminal"
+
+    phase_guard = AttemptPhaseGuard()
+    assert phase_guard.phase is AttemptPhase.PREPARING
+    assert not phase_guard.is_terminal
+
+    with pytest.raises(ValueError, match="Illegal attempt phase transition"):
+        phase_guard.transition(AttemptPhase.FINAL_EVALUATING)
+
+    phase_guard.transition(AttemptPhase.TRAINING)
+    with phase_guard.epoch_evaluation():
+        assert phase_guard.is_epoch_evaluating is True
+        assert phase_guard.is_final_evaluating is False
+        phase_guard.require(AttemptPhase.EPOCH_EVALUATING)
+    assert phase_guard.phase is AttemptPhase.TRAINING
+
+    with phase_guard.final_evaluation():
+        assert phase_guard.is_final_evaluating is True
+        assert phase_guard.is_epoch_evaluating is False
+        with pytest.raises(ValueError, match="Illegal attempt phase transition"):
+            phase_guard.transition(AttemptPhase.TRAINING)
+        with pytest.raises(ValueError, match="Illegal attempt phase transition"):
+            phase_guard.transition(AttemptPhase.EPOCH_EVALUATING)
+
+    phase_guard.transition(AttemptPhase.EXPORTING)
+    phase_guard.transition(AttemptPhase.COMPLETED)
+    assert phase_guard.is_terminal is True
+    with pytest.raises(ValueError, match="Illegal attempt phase transition"):
+        phase_guard.transition(AttemptPhase.FAILED)
+
+    # ResumeProgressGuard distinguishes resumed_checkpoint vs latest_new_checkpoint and blocks 0-epoch success.
+    old_ckpt = tmp_path / "resumed-checkpoint-0005.pt"
+    old_ckpt.write_bytes(b"old")
+    progress = ResumeProgressGuard(resumed_checkpoint=old_ckpt, resumed_epoch=5)
+    assert progress.resumed_checkpoint == old_ckpt
+    assert progress.resumed_epoch == 5
+    assert progress.latest_new_checkpoint is None
+    assert progress.has_new_progress is False
+
+    with pytest.raises(NativeRuntimeMismatch, match="0 new epochs"):
+        progress.require_new_progress()
+
+    with pytest.raises(ValueError, match="resumed_epoch"):
+        progress.record_epoch(5)
+    with pytest.raises(ValueError, match="alias resumed_checkpoint"):
+        progress.record_new_checkpoint(old_ckpt)
+    with pytest.raises(ValueError, match="resumed_epoch"):
+        progress.record_new_checkpoint({"name": "checkpoint-0005.pt", "epoch": 5})
+
+    progress.record_epoch(6)
+    assert progress.has_new_progress is True
+    assert progress.completed_new_epochs == 1
+    assert progress.latest_new_epoch == 6
+    progress.require_new_progress()
+    with pytest.raises(NativeRuntimeMismatch, match="without committing a new checkpoint"):
+        progress.require_new_progress(require_checkpoint=True)
+    with pytest.raises(ValueError, match="advance past"):
+        progress.record_epoch(6)
+
+    progress.record_new_checkpoint({"name": "checkpoint-0006.pt", "epoch": 6})
+    progress.require_new_progress(require_checkpoint=True)
+    snap = progress.latest_new_checkpoint
+    assert isinstance(snap, dict) and snap["name"] == "checkpoint-0006.pt"
+    snap["name"] = "tampered"
+    assert progress.latest_new_checkpoint == {"name": "checkpoint-0006.pt", "epoch": 6}

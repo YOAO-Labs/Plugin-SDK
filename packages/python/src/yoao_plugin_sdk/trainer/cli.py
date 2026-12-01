@@ -20,7 +20,11 @@ from yoao_plugin_sdk.trainer.protocol import (
     ValidateConfigResultV1,
     canonical_json_bytes,
 )
-from yoao_plugin_sdk.trainer.runtime import run_with_signal_receipt
+from yoao_plugin_sdk.trainer.runtime import (
+    _CancelledTraining,
+    _RunLifecycleGuard,
+    run_with_signal_receipt,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -100,6 +104,24 @@ def _detect_cuda_initialized() -> bool:
     return False
 
 
+def _write_preview_report(
+    output_dir: Path,
+    report: PreviewReportV1,
+    *,
+    logger_prefix: str,
+) -> bool:
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(output_dir / "report.json", report)
+        return True
+    except Exception as exc:
+        print(
+            f"{logger_prefix} preview failed to write report.json: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+
 def _run_preview_command(
     plugin: TrainerPlugin,
     spec_path: Path,
@@ -111,44 +133,91 @@ def _run_preview_command(
     if not callable(preview_fn):
         print(f"{logger_prefix}: plugin does not implement preview()", file=sys.stderr)
         return 2
-    output_dir.mkdir(parents=True, exist_ok=True)
-    input_digest = "0" * 64
-    policy_digest = "0" * 64
+    guard = _RunLifecycleGuard(logger_prefix=logger_prefix)
+    spec: PreviewSpecV1 | None = None
     try:
+        guard.install_and_start()
         raw = json.loads(spec_path.read_text(encoding="utf-8"))
         spec = PreviewSpecV1.model_validate(raw)
-        input_digest = spec.input_digest
-        policy_digest = spec.policy_digest
+        output_dir.mkdir(parents=True, exist_ok=True)
         result = preview_fn(spec, output_dir, spec_path=spec_path)
+        guard.begin_finalizing()
         if isinstance(result, PreviewReportV1):
-            report_path = output_dir / "report.json"
-            if not report_path.is_file():
-                atomic_write_json(report_path, result)
+            if not _write_preview_report(output_dir, result, logger_prefix=logger_prefix):
+                guard.mark_terminal()
+                return 1
+            guard.mark_terminal()
             return 0 if result.status == "succeeded" else 1
-        if isinstance(result, int):
-            return int(result)
-        return 0
-    except Exception as exc:
-        code = classify_failure(exc)
-        if code == "native_exception":
-            code = "preview_failed"
-        message = sanitize_failure_message(exc, type(exc).__name__)
+        if type(result) is int and not isinstance(result, bool):
+            guard.mark_terminal()
+            return result
+        message = (
+            f"preview() must return PreviewReportV1 or int, got {type(result).__name__}"
+        )
         failed_report = PreviewReportV1(
             protocol_version=TRAINER_PROTOCOL_VERSION,
             status="failed",
-            input_digest=input_digest,
-            policy_digest=policy_digest,
+            input_digest=spec.input_digest,
+            policy_digest=spec.policy_digest,
+            cuda_initialized=_detect_cuda_initialized(),
+            outputs=[],
+            failure_code="invalid_preview_result",
+            failure_message=message,
+        )
+        _write_preview_report(output_dir, failed_report, logger_prefix=logger_prefix)
+        print(
+            f"{logger_prefix} preview failed (invalid_preview_result): {message}",
+            file=sys.stderr,
+        )
+        guard.mark_terminal()
+        return 1
+    except (_CancelledTraining, KeyboardInterrupt) as exc:
+        guard.begin_finalizing()
+        message = sanitize_failure_message(exc, "Preview cancelled")
+        if spec is not None:
+            cancelled_report = PreviewReportV1(
+                protocol_version=TRAINER_PROTOCOL_VERSION,
+                status="failed",
+                input_digest=spec.input_digest,
+                policy_digest=spec.policy_digest,
+                cuda_initialized=_detect_cuda_initialized(),
+                outputs=[],
+                failure_code="preview_cancelled",
+                failure_message=message,
+            )
+            _write_preview_report(output_dir, cancelled_report, logger_prefix=logger_prefix)
+        print(f"{logger_prefix} preview cancelled: {message}", file=sys.stderr)
+        guard.mark_terminal()
+        return 130
+    except Exception as exc:
+        guard.begin_finalizing()
+        message = sanitize_failure_message(exc, type(exc).__name__)
+        if spec is None:
+            print(
+                f"{logger_prefix} preview failed (invalid_spec): {message}",
+                file=sys.stderr,
+            )
+            guard.mark_terminal()
+            return 1
+        code = classify_failure(exc)
+        if code == "native_exception":
+            code = "preview_failed"
+        failed_report = PreviewReportV1(
+            protocol_version=TRAINER_PROTOCOL_VERSION,
+            status="failed",
+            input_digest=spec.input_digest,
+            policy_digest=spec.policy_digest,
             cuda_initialized=_detect_cuda_initialized(),
             outputs=[],
             failure_code=code,
             failure_message=message,
         )
-        try:
-            atomic_write_json(output_dir / "report.json", failed_report)
-        except Exception:
-            pass
+        _write_preview_report(output_dir, failed_report, logger_prefix=logger_prefix)
         print(f"{logger_prefix} preview failed ({code}): {message}", file=sys.stderr)
+        guard.mark_terminal()
         return 1
+    finally:
+        guard.restore()
 
 
 def run_trainer_cli(
