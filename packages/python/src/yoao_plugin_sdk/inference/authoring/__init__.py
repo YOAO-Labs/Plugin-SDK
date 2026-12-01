@@ -1,6 +1,26 @@
 """Framework-independent detection plugin authoring API."""
-from .types import Detection, DetectionConfig, DetectionModel, DetectionProvider
+from .types import (
+    CpuStandaloneMode,
+    DeploymentMode,
+    Detection,
+    DetectionConfig,
+    DetectionModel,
+    DetectionProvider,
+    GpuLocalDevMode,
+    GpuManagedMode,
+)
 from .manifest import load_manifest
 from .app import create_detection_app
 
-__all__ = ["Detection", "DetectionConfig", "DetectionModel", "DetectionProvider", "create_detection_app", "load_manifest"]
+__all__ = [
+    "CpuStandaloneMode",
+    "DeploymentMode",
+    "Detection",
+    "DetectionConfig",
+    "DetectionModel",
+    "DetectionProvider",
+    "GpuLocalDevMode",
+    "GpuManagedMode",
+    "create_detection_app",
+    "load_manifest",
+]

@@ -225,8 +225,6 @@ def install_plugin_service(app: FastAPI, lifecycle_getter: Callable[[], Any]) ->
     token = Path(token_file).read_text(encoding="utf-8").strip()
     if len(token) < 32:
         raise RuntimeError("Plugin credential is unavailable or invalid")
-    install_backend_routing_controller(app)
-
     @app.middleware("http")
     async def authentication(request: Request, call_next):
         if request.url.path not in {
@@ -242,6 +240,10 @@ def install_plugin_service(app: FastAPI, lifecycle_getter: Callable[[], Any]) ->
                     status_code=exc.status_code, content={"detail": exc.detail}
                 )
         return await call_next(request)
+
+    install_backend_routing_controller(
+        app, registry_id=options["expected_registry_id"]
+    )
 
     def lifecycle():
         current = lifecycle_getter()

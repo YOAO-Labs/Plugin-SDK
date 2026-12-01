@@ -494,6 +494,24 @@ export function validateTrainEvent(payload) {
   if (payload.detail !== undefined && !isPlainObject(payload.detail)) {
     throw new Error("detail must be an object");
   }
+  if (payload.kind === "phase" && (payload.phase === undefined || payload.phase === null)) {
+    throw new Error("kind='phase' requires phase");
+  }
+  if (payload.kind === "epoch" && (payload.epoch === undefined || payload.epoch === null)) {
+    throw new Error("kind='epoch' requires epoch");
+  }
+  if (payload.kind === "progress" && (payload.progress === undefined || payload.progress === null)) {
+    throw new Error("kind='progress' requires progress");
+  }
+  if (payload.kind === "checkpoint" && (payload.epoch === undefined || payload.epoch === null)) {
+    throw new Error("kind='checkpoint' requires epoch");
+  }
+  if (
+    payload.kind === "warning" &&
+    (!payload.detail || Object.keys(payload.detail).length === 0)
+  ) {
+    throw new Error("kind='warning' requires non-empty detail");
+  }
   return payload;
 }
 

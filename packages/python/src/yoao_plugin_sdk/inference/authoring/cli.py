@@ -17,6 +17,7 @@ import time
 
 import httpx
 
+from yoao_plugin_sdk._process_group import _ManagedProcessGroup
 from yoao_plugin_sdk.inference._scaffold import init_project
 from yoao_plugin_sdk.inference.runtime.environment import migrated_value
 
@@ -47,7 +48,12 @@ def dev_server(args) -> None:
     with tempfile.TemporaryDirectory(prefix="yoao-inference-dev-") as state:
         environment = isolated_provider_environment(os.environ)
         environment["YOAO_PLUGIN_DATA_DIR"] = state
-        process = subprocess.Popen(command, env=environment)
+        process = subprocess.Popen(
+            command,
+            env=environment,
+            start_new_session=(os.name == "posix"),
+        )
+        group = _ManagedProcessGroup(process, new_session=(os.name == "posix"))
         try:
             with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", timeout=120,
                               trust_env=False,
@@ -55,6 +61,7 @@ def dev_server(args) -> None:
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
+                        group.mark_reaped()
                         raise ValueError(f"developer service exited before readiness: {process.returncode}")
                     try:
                         if client.get("/health", timeout=2).status_code == 200:
@@ -77,16 +84,11 @@ def dev_server(args) -> None:
                     raise ValueError("preflight did not establish CUDA residency")
             print("Developer provider ready; this is not platform-managed qualification", flush=True)
             code = process.wait()
+            group.mark_reaped()
             if code:
                 raise ValueError(f"developer service exited with status {code}")
         finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            group.terminate_and_reap(grace_timeout=30.0)
 
 
 def main(argv: list[str] | None = None) -> None:

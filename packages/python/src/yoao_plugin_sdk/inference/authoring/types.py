@@ -4,9 +4,42 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, TypeAlias
 
 from PIL.Image import Image
+
+
+@dataclass(frozen=True, slots=True)
+class CpuStandaloneMode:
+    """Explicit CPU standalone deployment mode (bearer-only terminal drain when bound)."""
+
+    device: Literal["cpu"] = "cpu"
+    expected_registry_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GpuManagedMode:
+    """Explicit CUDA managed deployment mode with signed GPU admission keyring."""
+
+    device: str
+    physical_gpu_uuid: str
+    expected_registry_id: str
+    expected_gpu_resource_id: str
+    evictable_verified: bool = False
+    allow_legacy_workloads: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GpuLocalDevMode:
+    """Explicit CUDA local development mode admitting legacy workloads without a keyring."""
+
+    device: str
+    physical_gpu_uuid: str
+    expected_registry_id: str | None = None
+    expected_gpu_resource_id: str | None = None
+
+
+DeploymentMode: TypeAlias = CpuStandaloneMode | GpuManagedMode | GpuLocalDevMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,3 +152,52 @@ class DetectionConfig:
             )
         if self.evictable_verified and not self.verify_keyring:
             raise ValueError("verified lifecycle requires an admission keyring")
+        self._resolve_deployment_mode()
+
+    def _resolve_deployment_mode(self) -> DeploymentMode:
+        if self.device == "cpu":
+            if self.expected_gpu_resource_id is not None:
+                raise ValueError(
+                    "CPU deployment cannot bind an expected GPU resource identity"
+                )
+            if self.verify_keyring:
+                raise ValueError(
+                    "CPU deployment cannot configure a managed GPU admission keyring"
+                )
+            return CpuStandaloneMode(
+                device="cpu",
+                expected_registry_id=self.expected_registry_id,
+            )
+
+        assert self.physical_gpu_uuid is not None
+        if self.expected_gpu_resource_id and not self.expected_registry_id:
+            raise ValueError(
+                "GPU resource binding requires expected_registry_id"
+            )
+        if self.verify_keyring:
+            assert self.expected_registry_id is not None
+            assert self.expected_gpu_resource_id is not None
+            return GpuManagedMode(
+                device=self.device,
+                physical_gpu_uuid=self.physical_gpu_uuid,
+                expected_registry_id=self.expected_registry_id,
+                expected_gpu_resource_id=self.expected_gpu_resource_id,
+                evictable_verified=self.evictable_verified,
+                allow_legacy_workloads=self.allow_legacy_workloads,
+            )
+        if self.allow_legacy_workloads:
+            return GpuLocalDevMode(
+                device=self.device,
+                physical_gpu_uuid=self.physical_gpu_uuid,
+                expected_registry_id=self.expected_registry_id,
+                expected_gpu_resource_id=self.expected_gpu_resource_id,
+            )
+        raise ValueError(
+            "CUDA deployment without verify_keyring must enable allow_legacy_workloads=True "
+            "or provide managed GPU admission credentials"
+        )
+
+    @property
+    def deployment_mode(self) -> DeploymentMode:
+        """Discriminated deployment mode derived from the validated configuration."""
+        return self._resolve_deployment_mode()

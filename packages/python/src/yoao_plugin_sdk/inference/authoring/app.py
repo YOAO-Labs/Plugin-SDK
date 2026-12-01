@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import hashlib
+import json
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 import httpx
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from yoao_plugin_sdk.inference.runtime.backend_auth import require_external_bearer
 from yoao_plugin_sdk.inference.runtime.gpu_lifecycle import ManagedGpuLifecycle
-from yoao_plugin_sdk.inference.runtime.managed_pool import BuildArtifact, ManagedLruPool
+from yoao_plugin_sdk.inference.runtime.managed_pool import (
+    BuildArtifact,
+    ManagedBuildTimeout,
+    ManagedLruPool,
+    ManagedPoolBusyError,
+    run_blocking_until_complete,
+)
 from yoao_plugin_sdk.inference.runtime.versions import versions_payload
 from yoao_protocol_v2 import BatchPredictResponse, PredictionResult, TaskItem
 from yoao_protocol_v2.lifecycle import (
@@ -31,12 +39,14 @@ from yoao_protocol_v2.lifecycle import (
     parse_gpu_admission_header_values,
     parse_gpu_control_token_header_values,
 )
+from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
 from yoao_protocol_v2.routing_runtime import install_backend_routing_controller
+from yoao_protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
 from yoao_protocol_v2.version import PROTOCOL_VERSION, COMPAT_PROTOCOL_VERSIONS
 
 from .conversion import rectangles
 from .image import fetch_image
-from .types import DetectionConfig, DetectionProvider
+from .types import CpuStandaloneMode, DetectionConfig, DetectionProvider
 
 
 class Params(BaseModel):
@@ -54,10 +64,53 @@ def receipt_digest(receipt: dict) -> str:
     ).hexdigest()
 
 
+def _validation_http_error(exc: ValidationError) -> HTTPException:
+    return HTTPException(
+        422,
+        detail=exc.errors(
+            include_url=False, include_input=False, include_context=False
+        ),
+    )
+
+
+async def _parse_json_body(request: Request) -> Any:
+    try:
+        return await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(422, "Malformed JSON request body") from exc
+
+
+def _validate_model(model_cls: type[Any], payload: Any) -> Any:
+    try:
+        return model_cls.model_validate(payload)
+    except ValidationError as exc:
+        raise _validation_http_error(exc) from exc
+
+
+def _validate_model_json(model_cls: type[Any], raw: bytes) -> Any:
+    try:
+        return model_cls.model_validate_json(raw)
+    except (ValidationError, UnicodeDecodeError, ValueError) as exc:
+        if isinstance(exc, ValidationError):
+            raise _validation_http_error(exc) from exc
+        raise HTTPException(422, "Malformed JSON request body") from exc
+
+
 def create_detection_app(
     provider: DetectionProvider, config: DetectionConfig
 ) -> FastAPI:
     """Compose one process, one pool, and one lifecycle around a provider."""
+
+    deployment_mode = config.deployment_mode
+    has_cpu_terminal_drain = (
+        isinstance(deployment_mode, CpuStandaloneMode)
+        and bool(config.expected_registry_id)
+    )
+    has_gpu_terminal_drain = (
+        config.device.startswith("cuda:")
+        and bool(config.expected_registry_id)
+        and bool(config.expected_gpu_resource_id)
+    )
 
     def resolve_managed(identity_obj: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         if config.managed_store is None:
@@ -143,12 +196,15 @@ def create_detection_app(
 
     @app.middleware("http")
     async def authentication(request: Request, call_next):
-        if request.url.path != "/health":
+        if request.url.path not in {
+            "/health",
+            ROUTE_CONTROL_PATH,
+            ROUTE_STATUS_PATH,
+            SCOPE_RETIREMENT_PATH,
+        }:
             try:
                 require_external_bearer(request, config.token)
             except HTTPException as exc:
-                from fastapi.responses import JSONResponse
-
                 return JSONResponse(
                     status_code=exc.status_code, content={"detail": exc.detail}
                 )
@@ -162,6 +218,36 @@ def create_detection_app(
         operation.track_future(future)
         if future is not None:
             controller.track_background_future(future)
+
+    def track_pending_builders(operation, key: str | None) -> None:
+        if key is None:
+            return
+        for pending in pool.pending_builder_futures_now(key):
+            track(operation, pending)
+
+    async def run_tracked(operation, call, *args):
+        future = asyncio.get_running_loop().run_in_executor(None, call, *args)
+        track(operation, future)
+        outer_cancelled: asyncio.CancelledError | None = None
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                if future.cancelled():
+                    raise
+                outer_cancelled = outer_cancelled or exc
+            except BaseException:
+                if future.done():
+                    break
+                raise
+        if outer_cancelled is not None:
+            try:
+                future.result()
+            except BaseException as exc:
+                if exc is not outer_cancelled:
+                    raise outer_cancelled from exc
+            raise outer_cancelled
+        return future.result()
 
     def headers(request: Request):
         try:
@@ -191,7 +277,7 @@ def create_detection_app(
             scope, generation_header=generation, token=token
         )
 
-    async def identity(context: dict) -> tuple[str, dict | None]:
+    def validate_context_structure(context: Any) -> dict[str, Any]:
         if not isinstance(context, dict):
             raise HTTPException(422, "Context must be an object")
         if context.get("task", "detect") not in ("detect", "detection") or context.get(
@@ -212,19 +298,32 @@ def create_detection_app(
                 or any(k not in {"series", "size"} for k in variants)
             ):
                 raise HTTPException(422, "Unsupported model variant")
-            return json.dumps({"kind": "builtin", "name": name}, sort_keys=True), None
+            return {"kind": "builtin", "name": name}
         if not isinstance(ref, dict) or variants or config.managed_store is None:
             raise HTTPException(
                 422,
                 "Managed model reference requires an installed model and empty variants",
             )
-        try:
-            from uuid import UUID
+        return {"kind": "managed", "ref": ref, "model_id": context.get("model_id")}
 
+    async def resolve_identity(
+        parsed_context: dict[str, Any], operation
+    ) -> tuple[str, dict | None]:
+        if parsed_context["kind"] == "builtin":
+            return (
+                json.dumps(
+                    {"kind": "builtin", "name": parsed_context["name"]}, sort_keys=True
+                ),
+                None,
+            )
+        ref = parsed_context["ref"]
+        try:
             version = str(UUID(str(ref["model_version_id"])))
-            if context.get("model_id") != "trained:" + version:
+            if parsed_context["model_id"] != "trained:" + version:
                 raise ValueError("model_id does not match reference")
-            receipt = await asyncio.to_thread(config.managed_store.receipt, version)
+            receipt = await run_tracked(
+                operation, config.managed_store.receipt, version
+            )
             actual = config.runtime_receipt(receipt)
             if any(
                 actual.get(k) != ref.get(k)
@@ -355,19 +454,11 @@ def create_detection_app(
             result["managed_lifecycle"] = ManagedLifecycleCapabilities().model_dump(
                 mode="json"
             )
-        if (
-            config.device.startswith("cuda:")
-            and config.expected_registry_id
-            and config.expected_gpu_resource_id
-        ):
+        if has_gpu_terminal_drain:
             result["terminal_lifecycle"] = {
                 "terminal_drain_signed_endpoint": "/lifecycle/terminal-drain-signed"
             }
-        if (
-            config.device == "cpu"
-            and config.expected_registry_id
-            and not config.expected_gpu_resource_id
-        ):
+        elif has_cpu_terminal_drain:
             result["terminal_lifecycle"] = {
                 "terminal_drain_endpoint": "/lifecycle/terminal-drain"
             }
@@ -389,17 +480,10 @@ def create_detection_app(
     async def install(request: Request):
         if config.managed_store is None:
             raise HTTPException(404, "Managed models are not configured")
+        raw_body = await _parse_json_body(request)
+        body = _validate_model(config.install_request_model, raw_body)
         operation = await lifecycle.begin_maintenance()
         try:
-            try:
-                body = config.install_request_model.model_validate(await request.json())
-            except ValidationError as exc:
-                raise HTTPException(
-                    422,
-                    detail=exc.errors(
-                        include_url=False, include_input=False, include_context=False
-                    ),
-                ) from exc
             install_task = asyncio.create_task(config.managed_store.install(body))
             track(operation, install_task)
             try:
@@ -423,60 +507,50 @@ def create_detection_app(
             raise HTTPException(404, "Managed models are not configured")
         try:
             return config.runtime_receipt(
-                await asyncio.to_thread(config.managed_store.receipt, version_id)
+                await run_blocking_until_complete(
+                    config.managed_store.receipt, version_id
+                )
             )
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(404, "Managed model unavailable") from exc
 
     @app.post("/predict")
     async def predict(request: Request):
+        body = await _parse_json_body(request)
+        if not isinstance(body, dict) or not isinstance(
+            body.get("context", {}), dict
+        ):
+            raise HTTPException(422, "Invalid prediction envelope")
+        single = "task" in body and "tasks" not in body
+        raw_tasks = [body["task"]] if single else body.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            raise HTTPException(422, "At least one task is required")
+        context = body.get("context", {})
+        try:
+            tasks = [TaskItem.model_validate(item) for item in raw_tasks]
+            params = Params.model_validate(context.get("params") or {}).model_dump()
+        except ValidationError as exc:
+            raise _validation_http_error(exc) from exc
+        if "classes" in context:
+            classes = context["classes"]
+            if (
+                not isinstance(classes, list)
+                or not classes
+                or any(type(index) is not int or index < 0 for index in classes)
+            ):
+                raise HTTPException(
+                    422,
+                    "classes must be a nonempty list of nonnegative integer indices",
+                )
+            params["classes"] = classes
+        parsed_context = validate_context_structure(context)
+
         operation = await begin(request, AdmissionScope.PREDICT)
         key = None
         try:
-            body = await request.json()
-            if not isinstance(body, dict) or not isinstance(
-                body.get("context", {}), dict
-            ):
-                raise HTTPException(422, "Invalid prediction envelope")
-            single = "task" in body and "tasks" not in body
-            raw_tasks = [body["task"]] if single else body.get("tasks")
-            if not isinstance(raw_tasks, list) or not raw_tasks:
-                raise HTTPException(422, "At least one task is required")
-            try:
-                tasks = [TaskItem.model_validate(item) for item in raw_tasks]
-                context = body.get("context", {})
-                params = Params.model_validate(context.get("params") or {}).model_dump()
-            except ValidationError as exc:
-                raise HTTPException(
-                    422,
-                    detail=exc.errors(
-                        include_url=False, include_input=False, include_context=False
-                    ),
-                ) from exc
-            if "classes" in context:
-                classes = context["classes"]
-                if (
-                    not isinstance(classes, list)
-                    or not classes
-                    or any(type(index) is not int or index < 0 for index in classes)
-                ):
-                    raise HTTPException(
-                        422,
-                        "classes must be a nonempty list of nonnegative integer indices",
-                    )
-                params["classes"] = classes
-            key, meta = await identity(context)
+            key, meta = await resolve_identity(parsed_context, operation)
             output = []
-            for task in tasks:
-                try:
-                    image = await asyncio.to_thread(
-                        fetch_image, task.file_path, config.allowed_image_hosts
-                    )
-                except (ValueError, OSError, httpx.HTTPError) as exc:
-                    raise HTTPException(
-                        422,
-                        "Image input is invalid or unavailable; check the allowed host and image limits",
-                    ) from exc
+            try:
                 async with pool.borrow(key) as lease:
                     if "classes" in params and any(
                         index >= len(lease.resource.classes)
@@ -485,52 +559,68 @@ def create_detection_app(
                         raise HTTPException(
                             422, "class index is not supported by the model"
                         )
-                    future = asyncio.ensure_future(
-                        asyncio.to_thread(lease.resource.predict, image, params)
+                    model_version = (
+                        context.get("model_id") if meta else json.loads(key)["name"]
                     )
-                    track(operation, future)
-                    try:
-                        detected = await asyncio.shield(future)
-                    except asyncio.CancelledError:
-                        while not future.done():
-                            try:
-                                await asyncio.shield(future)
-                            except asyncio.CancelledError:
-                                pass
-                            except Exception:
-                                break
-                        raise
-                    items = rectangles(
-                        detected, lease.resource.classes, image.width, image.height
-                    )
-                    output.append(
-                        PredictionResult(
-                            task=task.id,
-                            result=items,
-                            meta=meta,
-                            model_version=context.get("model_id")
-                            if meta
-                            else json.loads(key)["name"],
-                            cache_hit=lease.cache_hit,
-                            model_load_ms=lease.load_ms,
+                    for task_index, task in enumerate(tasks):
+                        try:
+                            image = await run_tracked(
+                                operation,
+                                fetch_image,
+                                task.file_path,
+                                config.allowed_image_hosts,
+                            )
+                        except (ValueError, OSError, httpx.HTTPError) as exc:
+                            raise HTTPException(
+                                422,
+                                "Image input is invalid or unavailable; check the allowed host and image limits",
+                            ) from exc
+                        detected = await run_tracked(
+                            operation,
+                            lease.resource.predict,
+                            image,
+                            params,
                         )
-                    )
+                        items = rectangles(
+                            detected, lease.resource.classes, image.width, image.height
+                        )
+                        output.append(
+                            PredictionResult(
+                                task=task.id,
+                                result=items,
+                                meta=meta,
+                                model_version=model_version,
+                                cache_hit=lease.cache_hit if task_index == 0 else True,
+                                model_load_ms=lease.load_ms if task_index == 0 else None,
+                            )
+                        )
+            except ManagedPoolBusyError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except ManagedBuildTimeout as exc:
+                track(operation, exc.builder)
+                raise HTTPException(504, str(exc)) from exc
             if single:
                 return output[0].model_dump(exclude_none=True)
             return BatchPredictResponse(results=output).model_dump(exclude_none=True)
         finally:
-            if key is not None:
-                track(operation, pool.builder_for_now(key))
+            track_pending_builders(operation, key)
             await operation.close()
 
     @app.post("/warmup")
     async def warmup(request: Request):
+        body = await _parse_json_body(request)
+        parsed_context = validate_context_structure(body)
         operation = await begin(request, AdmissionScope.WARMUP)
         key = None
         try:
-            body = await request.json()
-            key, _ = await identity(body)
-            hit, duration, evicted = await pool.warmup(key)
+            key, _ = await resolve_identity(parsed_context, operation)
+            try:
+                hit, duration, evicted = await pool.warmup(key)
+            except ManagedPoolBusyError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except ManagedBuildTimeout as exc:
+                track(operation, exc.builder)
+                raise HTTPException(504, str(exc)) from exc
             return {
                 "ok": True,
                 "cache_hit": hit,
@@ -538,8 +628,7 @@ def create_detection_app(
                 "evicted": evicted,
             }
         finally:
-            if key is not None:
-                track(operation, pool.builder_for_now(key))
+            track_pending_builders(operation, key)
             await operation.close()
 
     @app.post("/unload")
@@ -549,19 +638,21 @@ def create_detection_app(
         if not body.strip():
             if generation is not None:
                 raise HTTPException(403, "Generation requires a signed transition")
-            return await lifecycle.legacy_unload()
-        transition = GenerationTransitionRequest.model_validate_json(body)
-        return (
-            await lifecycle.managed_unload(
-                transition.generation, generation_header=generation, token=token
-            )
-        ).model_dump(mode="json")
+            try:
+                return await lifecycle.legacy_unload()
+            except ManagedPoolBusyError as exc:
+                raise HTTPException(503, str(exc)) from exc
+        transition = _validate_model_json(GenerationTransitionRequest, body)
+        try:
+            return (
+                await lifecycle.managed_unload(
+                    transition.generation, generation_header=generation, token=token
+                )
+            ).model_dump(mode="json")
+        except ManagedPoolBusyError as exc:
+            raise HTTPException(503, str(exc)) from exc
 
-    if (
-        config.device == "cpu"
-        and config.expected_registry_id
-        and not config.expected_gpu_resource_id
-    ):
+    if has_cpu_terminal_drain:
 
         @app.post("/lifecycle/terminal-drain")
         async def terminal_drain(body: TerminalDrainRequest):
@@ -571,7 +662,7 @@ def create_detection_app(
                 operation_id=body.operation_id,
             )
 
-    if config.device.startswith("cuda:"):
+    if has_gpu_terminal_drain:
 
         @app.post("/lifecycle/terminal-drain-signed")
         async def terminal_drain_signed(
@@ -586,7 +677,9 @@ def create_detection_app(
     @app.post("/drain/cancel")
     async def drain(request: Request):
         generation, token = headers(request)
-        transition = GenerationTransitionRequest.model_validate(await request.json())
+        transition = _validate_model(
+            GenerationTransitionRequest, await _parse_json_body(request)
+        )
         method = (
             lifecycle.cancel_drain
             if request.url.path.endswith("/cancel")
@@ -600,18 +693,20 @@ def create_detection_app(
 
     @app.post("/lifecycle/mode")
     async def mode(request: Request):
+        req = _validate_model(LifecycleModeRequest, await _parse_json_body(request))
         return (
             await lifecycle.set_mode(
-                LifecycleModeRequest.model_validate(await request.json()),
+                req,
                 token=control_token(request),
             )
         ).model_dump(mode="json")
 
     @app.post("/lifecycle/reset")
     async def reset(request: Request):
+        req = _validate_model(LifecycleResetRequest, await _parse_json_body(request))
         return (
             await lifecycle.reset(
-                LifecycleResetRequest.model_validate(await request.json()),
+                req,
                 token=control_token(request),
             )
         ).model_dump(mode="json")

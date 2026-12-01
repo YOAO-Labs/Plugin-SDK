@@ -436,6 +436,26 @@ test("yoao-trainer/v1 validators and canonicalJsonDigest enforce frozen contract
     () => validateTrainEvent({ seq: 1, kind: "phase", metrics: new Date() }),
     /metrics must be an object/,
   );
+  assert.throws(
+    () => validateTrainEvent({ seq: 1, kind: "phase" }),
+    /kind='phase' requires phase/,
+  );
+  assert.throws(
+    () => validateTrainEvent({ seq: 1, kind: "epoch" }),
+    /kind='epoch' requires epoch/,
+  );
+  assert.throws(
+    () => validateTrainEvent({ seq: 1, kind: "progress" }),
+    /kind='progress' requires progress/,
+  );
+  assert.throws(
+    () => validateTrainEvent({ seq: 1, kind: "checkpoint" }),
+    /kind='checkpoint' requires epoch/,
+  );
+  assert.throws(
+    () => validateTrainEvent({ seq: 1, kind: "warning" }),
+    /kind='warning' requires non-empty detail/,
+  );
 
   const receipt = validateTrainReceipt({
     protocol_version: TRAINER_PROTOCOL_VERSION,

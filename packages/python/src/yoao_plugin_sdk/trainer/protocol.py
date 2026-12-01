@@ -382,13 +382,23 @@ class TrainEventV1(BaseModel):
         return 0.0 if as_float == 0.0 else as_float
 
     @model_validator(mode="after")
-    def _validate_epoch_bounds(self) -> TrainEventV1:
+    def _validate_event_invariants(self) -> TrainEventV1:
         if (
             self.epoch is not None
             and self.total_epochs is not None
             and self.epoch > self.total_epochs
         ):
             raise ValueError("epoch cannot exceed total_epochs")
+        if self.kind == "phase" and self.phase is None:
+            raise ValueError("kind='phase' requires phase")
+        if self.kind == "epoch" and self.epoch is None:
+            raise ValueError("kind='epoch' requires epoch")
+        if self.kind == "progress" and self.progress is None:
+            raise ValueError("kind='progress' requires progress")
+        if self.kind == "checkpoint" and self.epoch is None:
+            raise ValueError("kind='checkpoint' requires epoch")
+        if self.kind == "warning" and not self.detail:
+            raise ValueError("kind='warning' requires non-empty detail")
         return self
 
 

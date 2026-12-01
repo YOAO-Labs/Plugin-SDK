@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from enum import Enum
 import json
 import math
 import os
@@ -12,14 +13,16 @@ import shlex
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
 import uuid
 import zlib
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from yoao_plugin_sdk._process_group import _ManagedProcessGroup
 from yoao_plugin_sdk.manifest import EXTENSION_MANIFEST_SCHEMA, load_manifest_file
 from yoao_plugin_sdk.trainer.files import atomic_write_json, digest_file
 from yoao_plugin_sdk.trainer.membership import POLICY_DIGEST, contract_for
@@ -55,14 +58,84 @@ _INPUT_MEMBERSHIP_FIELDS = frozenset(
 )
 
 
+if sys.version_info >= (3, 11):
+    from enum import StrEnum
+else:
+
+    class StrEnum(str, Enum):
+        def __str__(self) -> str:
+            return str(self.value)
+
+
+class CheckStatus(StrEnum):
+    """Four-state check outcome distinguishing skipped from dependency-blocked."""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    BLOCKED = "blocked"
+
+
 class CheckResultV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    passed: bool
-    skipped: bool = False
+    status: CheckStatus
     detail: str = ""
     evidence: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_and_computed_booleans(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        payload = dict(data)
+        has_status = "status" in payload
+        legacy_passed = payload.pop("passed", None)
+        legacy_skipped = payload.pop("skipped", None)
+        legacy_blocked = payload.pop("blocked", None)
+        if not has_status and legacy_passed is not None:
+            if legacy_blocked:
+                payload["status"] = CheckStatus.BLOCKED
+            elif legacy_skipped:
+                payload["status"] = CheckStatus.SKIPPED
+            elif legacy_passed:
+                payload["status"] = CheckStatus.PASSED
+            else:
+                payload["status"] = CheckStatus.FAILED
+        elif has_status:
+            status = CheckStatus(payload["status"])
+            expected_passed = status in (CheckStatus.PASSED, CheckStatus.SKIPPED)
+            expected_skipped = status is CheckStatus.SKIPPED
+            expected_blocked = status is CheckStatus.BLOCKED
+            if legacy_passed is not None and legacy_passed is not expected_passed:
+                raise ValueError(
+                    f"passed={legacy_passed!r} conflicts with status={status.value!r}"
+                )
+            if legacy_skipped is not None and legacy_skipped is not expected_skipped:
+                raise ValueError(
+                    f"skipped={legacy_skipped!r} conflicts with status={status.value!r}"
+                )
+            if legacy_blocked is not None and legacy_blocked is not expected_blocked:
+                raise ValueError(
+                    f"blocked={legacy_blocked!r} conflicts with status={status.value!r}"
+                )
+        return payload
+
+    @computed_field
+    @property
+    def passed(self) -> bool:
+        return self.status in (CheckStatus.PASSED, CheckStatus.SKIPPED)
+
+    @computed_field
+    @property
+    def skipped(self) -> bool:
+        return self.status is CheckStatus.SKIPPED
+
+    @computed_field
+    @property
+    def blocked(self) -> bool:
+        return self.status is CheckStatus.BLOCKED
 
 
 class TrainerCheckReport(BaseModel):
@@ -75,15 +148,21 @@ class TrainerCheckReport(BaseModel):
 
 
 def _ok(name: str, detail: str, **evidence: Any) -> CheckResultV1:
-    return CheckResultV1(name=name, passed=True, detail=detail, evidence=evidence)
+    return CheckResultV1(
+        name=name, status=CheckStatus.PASSED, detail=detail, evidence=evidence
+    )
 
 
 def _fail(name: str, detail: str) -> CheckResultV1:
-    return CheckResultV1(name=name, passed=False, detail=detail)
+    return CheckResultV1(name=name, status=CheckStatus.FAILED, detail=detail)
 
 
 def _skip(name: str, detail: str) -> CheckResultV1:
-    return CheckResultV1(name=name, passed=True, skipped=True, detail=detail)
+    return CheckResultV1(name=name, status=CheckStatus.SKIPPED, detail=detail)
+
+
+def _block(name: str, detail: str) -> CheckResultV1:
+    return CheckResultV1(name=name, status=CheckStatus.BLOCKED, detail=detail)
 
 
 def _make_solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -253,46 +332,10 @@ def _select_probe_target(caps: TrainerCapabilitiesV1) -> tuple[str, str, list[st
     return chosen_arch.id, chosen_task, [item for _, item in ranked]
 
 
-def _terminate_process_group(proc: subprocess.Popen[str], sig: int) -> None:
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, sig)
-            return
-        except ProcessLookupError:
-            return
-    try:
-        proc.send_signal(sig)
-    except ProcessLookupError:
-        pass
-
-
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-            return
-        except ProcessLookupError:
-            return
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
-
-
-def _reap_killed_process(proc: subprocess.Popen[str]) -> None:
-    try:
-        proc.communicate(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
-        proc.wait()
-
-
 def _run_subprocess(
     cmd: list[str], *, timeout_seconds: float, env: dict[str, str]
 ) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    new_session = os.name == "posix"
     try:
         proc = subprocess.Popen(
             cmd,
@@ -300,23 +343,25 @@ def _run_subprocess(
             stderr=subprocess.PIPE,
             text=True,
             env=env,
-            start_new_session=(os.name == "posix"),
+            start_new_session=new_session,
         )
     except OSError as exc:
         return None, f"failed to launch entrypoint: {exc}"
 
+    group = _ManagedProcessGroup(proc, new_session=new_session)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        group.mark_reaped()
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        _reap_killed_process(proc)
+        group.kill()
+        group.reap()
         return None, f"command timed out after {timeout_seconds}s"
     except BaseException:
-        _kill_process_group(proc)
-        _reap_killed_process(proc)
+        group.kill()
+        group.reap()
         raise
     finally:
-        _kill_process_group(proc)
+        group.cleanup()
 
     return (
         subprocess.CompletedProcess(
@@ -361,11 +406,11 @@ def _check_manifest(manifest_path: Path | None) -> tuple[CheckResultV1, Any | No
     except Exception as exc:
         return _fail("manifest", f"manifest validation failed: {exc}"), None
     if manifest.manifest_schema != EXTENSION_MANIFEST_SCHEMA:
-        return _fail("manifest", f"unexpected manifest_schema {manifest.manifest_schema!r}"), manifest
+        return _fail("manifest", f"unexpected manifest_schema {manifest.manifest_schema!r}"), None
     if manifest.extension_point != "trainer":
         return (
             _fail("manifest", f"expected extension_point='trainer', got {manifest.extension_point!r}"),
-            manifest,
+            None,
         )
     if manifest.protocol_version != TRAINER_PROTOCOL_VERSION:
         return (
@@ -373,7 +418,7 @@ def _check_manifest(manifest_path: Path | None) -> tuple[CheckResultV1, Any | No
                 "manifest",
                 f"expected protocol_version={TRAINER_PROTOCOL_VERSION!r}, got {manifest.protocol_version!r}",
             ),
-            manifest,
+            None,
         )
     return (
         _ok(
@@ -403,7 +448,7 @@ def _check_describe(
     except Exception as exc:
         return _fail("describe", f"describe output failed TrainerCapabilitiesV1 validation: {exc}"), None
     if proc.stdout.rstrip("\r\n") != canonical_json_bytes(caps).decode("utf-8"):
-        return _fail("describe", "describe stdout is not canonical JSON (sort_keys, compact separators)"), caps
+        return _fail("describe", "describe stdout is not canonical JSON (sort_keys, compact separators)"), None
     if manifest is not None:
         manifest_fw = manifest.extension.get("framework_id")
         if isinstance(manifest_fw, str) and manifest_fw != caps.framework_id:
@@ -412,7 +457,7 @@ def _check_describe(
                     "describe",
                     f"manifest extension.framework_id {manifest_fw!r} does not match describe framework_id {caps.framework_id!r}",
                 ),
-                caps,
+                None,
             )
     return (
         _ok(
@@ -771,7 +816,7 @@ def _check_train_and_membership(
         timeout_seconds=timeout_seconds,
         env=env,
     )
-    im_blocked = _fail("input_membership", "skipped because train check failed")
+    im_blocked = _block("input_membership", "blocked because train check failed")
     proc, err = _run_subprocess(
         [*cmd, "train", "--spec", str(spec_path), "--output", str(train_out)],
         timeout_seconds=timeout_seconds,
@@ -842,56 +887,71 @@ def _check_cancel(
     timeout_seconds: float,
     env: dict[str, str],
 ) -> CheckResultV1:
+    cancel_run_dir = work_dir / "cancel-run"
     _spec, spec_path, cancel_out = _prepare_train_spec(
         cmd,
         caps,
         target,
         dataset_info,
-        work_dir / "cancel-run",
+        cancel_run_dir,
         desired_epochs=25,
         extra_digest_tag="cancel",
         timeout_seconds=timeout_seconds,
         env=env,
     )
-    try:
-        proc = subprocess.Popen(
-            [*cmd, "train", "--spec", str(spec_path), "--output", str(cancel_out)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=(os.name == "posix"),
-        )
-    except OSError as exc:
-        return _fail("cancel", f"failed to launch entrypoint for cancel check: {exc}")
-
+    stdout_log = cancel_run_dir / "cancel.stdout.log"
+    stderr_log = cancel_run_dir / "cancel.stderr.log"
+    new_session = os.name == "posix"
     events_path = cancel_out / "events.jsonl"
     wait_start = time.monotonic()
     signal_wait_limit = min(max(timeout_seconds * 0.5, 2.0), 15.0)
     sent_signal = False
-    try:
-        while proc.poll() is None:
-            if (
-                not events_path.is_symlink()
-                and events_path.is_file()
-                and events_path.stat().st_size > 0
-            ) or (time.monotonic() - wait_start >= signal_wait_limit):
-                _terminate_process_group(proc, signal.SIGTERM)
-                sent_signal = True
-                break
-            time.sleep(0.005)
-        cancel_grace = min(timeout_seconds, 5.0)
+    with (
+        stdout_log.open("w", encoding="utf-8") as stdout_file,
+        stderr_log.open("w", encoding="utf-8") as stderr_file,
+    ):
         try:
-            _stdout, stderr = proc.communicate(timeout=cancel_grace)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            _reap_killed_process(proc)
-            return _fail("cancel", f"process ignored SIGTERM and did not exit within {cancel_grace:.1f}s")
-    finally:
-        _kill_process_group(proc)
-        if proc.poll() is None:
-            _reap_killed_process(proc)
+            proc = subprocess.Popen(
+                [*cmd, "train", "--spec", str(spec_path), "--output", str(cancel_out)],
+                stdout=stdout_file,
+                stderr=stderr_file,
+                text=True,
+                env=env,
+                start_new_session=new_session,
+            )
+        except OSError as exc:
+            return _fail("cancel", f"failed to launch entrypoint for cancel check: {exc}")
 
+        group = _ManagedProcessGroup(proc, new_session=new_session)
+        try:
+            while proc.poll() is None:
+                if (
+                    not events_path.is_symlink()
+                    and events_path.is_file()
+                    and events_path.stat().st_size > 0
+                ) or (time.monotonic() - wait_start >= signal_wait_limit):
+                    sent_signal = group.terminate(signal.SIGTERM)
+                    break
+                time.sleep(0.005)
+            cancel_grace = min(timeout_seconds, 5.0)
+            try:
+                proc.wait(timeout=cancel_grace)
+                group.mark_reaped()
+            except subprocess.TimeoutExpired:
+                group.kill()
+                group.reap()
+                return _fail(
+                    "cancel",
+                    f"process ignored SIGTERM and did not exit within {cancel_grace:.1f}s",
+                )
+        finally:
+            group.cleanup()
+
+    stderr = (
+        stderr_log.read_text(encoding="utf-8", errors="replace")
+        if stderr_log.is_file()
+        else ""
+    )
     if not sent_signal:
         return _fail("cancel", f"process exited ({proc.returncode}) before SIGTERM could be delivered")
     if proc.returncode != 130:
@@ -1046,16 +1106,30 @@ def check_trainer_plugin(
         Path(manifest_path) if manifest_path is not None else None
     )
     checks["manifest"] = manifest_res
+    if manifest_res.status is CheckStatus.FAILED:
+        reason = "blocked because manifest check failed"
+        checks["describe"] = _block("describe", reason)
+        checks["validate_config"] = _block("validate_config", reason)
+        if not skip_train:
+            for name in ("train", "input_membership", "cancel"):
+                checks[name] = _block(name, reason)
+        if check_preview:
+            checks["preview"] = _block("preview", reason)
+        return TrainerCheckReport(
+            entrypoint=cmd, passed=all(c.passed for c in checks.values()), checks=checks
+        )
+
     describe_res, caps = _check_describe(cmd, manifest_obj, timeout_seconds=timeout_seconds, env=env)
     checks["describe"] = describe_res
 
-    if caps is None:
-        checks["validate_config"] = _fail("validate_config", "skipped because describe failed")
+    if describe_res.status is not CheckStatus.PASSED or caps is None:
+        reason = "blocked because describe check failed"
+        checks["validate_config"] = _block("validate_config", reason)
         if not skip_train:
             for name in ("train", "input_membership", "cancel"):
-                checks[name] = _fail(name, "skipped because describe failed")
+                checks[name] = _block(name, reason)
         if check_preview:
-            checks["preview"] = _fail("preview", "skipped because describe failed")
+            checks["preview"] = _block("preview", reason)
         return TrainerCheckReport(
             entrypoint=cmd, passed=all(c.passed for c in checks.values()), checks=checks
         )
@@ -1075,9 +1149,13 @@ def check_trainer_plugin(
                 _set_tree_readonly(dataset_root)
 
             if not skip_train:
-                if target is None or dataset_info is None:
+                if (
+                    validate_res.status is not CheckStatus.PASSED
+                    or target is None
+                    or dataset_info is None
+                ):
                     for name in ("train", "input_membership", "cancel"):
-                        checks[name] = _fail(name, "skipped because validate_config failed")
+                        checks[name] = _block(name, "blocked because validate_config check failed")
                 else:
                     train_res, membership_res = _check_train_and_membership(
                         cmd, caps, target, dataset_info, work_dir,
@@ -1091,8 +1169,12 @@ def check_trainer_plugin(
                     )
 
             if check_preview:
-                if target is None or dataset_info is None:
-                    checks["preview"] = _fail("preview", "skipped because validate_config failed")
+                if (
+                    validate_res.status is not CheckStatus.PASSED
+                    or target is None
+                    or dataset_info is None
+                ):
+                    checks["preview"] = _block("preview", "blocked because validate_config check failed")
                 else:
                     checks["preview"] = _check_preview(
                         cmd, caps, target, dataset_info, work_dir,
@@ -1108,6 +1190,7 @@ def check_trainer_plugin(
 
 __all__ = [
     "CheckResultV1",
+    "CheckStatus",
     "TrainerCheckReport",
     "check_trainer_plugin",
 ]

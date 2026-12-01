@@ -11,23 +11,25 @@ import pytest
 
 import yoao_plugin_sdk.inference.runtime.device as device_mod
 from yoao_plugin_sdk.inference.runtime import (
+    DeviceState,
+    DeviceStatus,
     DeviceUnavailableError,
+    device_state,
     effective_device,
     effective_device_value,
     latch_cpu,
     require_gpu_device,
+    reset_device_state,
 )
 from yoao_plugin_sdk.inference.runtime.device import is_device_error
 
 
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    """每个测试前重置模块级 cache, 避免跨测试 latch 污染。"""
-    with device_mod._state_lock:
-        device_mod._effective_device_cache = None
+    """每个测试前重置模块级 DeviceState, 避免跨测试 latch 污染。"""
+    reset_device_state()
     yield
-    with device_mod._state_lock:
-        device_mod._effective_device_cache = None
+    reset_device_state()
 
 
 def test_configured_cpu_short_circuits() -> None:
@@ -328,3 +330,77 @@ def test_require_gpu_device_rejects_cpu_selection() -> None:
     latch_cpu("test")
     with pytest.raises(DeviceUnavailableError, match="CPU fallback is not supported"):
         require_gpu_device("cuda")
+
+
+def test_require_gpu_device_failure_enters_gpu_unavailable_without_cpu_pollution(
+    monkeypatch,
+) -> None:
+    """SDK-ISM-09: require_gpu_device failure latches GPU_UNAVAILABLE (effective=None), never 'cpu'."""
+    import sys
+    import types
+
+    calls = 0
+    mock_torch = types.ModuleType("torch")
+    mock_cuda = types.ModuleType("torch.cuda")
+
+    def _is_available() -> bool:
+        nonlocal calls
+        calls += 1
+        return False
+
+    mock_cuda.is_available = _is_available
+    mock_torch.cuda = mock_cuda
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+    monkeypatch.setitem(sys.modules, "torch.cuda", mock_cuda)
+
+    with pytest.raises(DeviceUnavailableError):
+        require_gpu_device(" CUDA:0 ")
+
+    state = device_state()
+    assert isinstance(state, DeviceState)
+    assert state.status is DeviceStatus.GPU_UNAVAILABLE
+    assert state.configured == "cuda:0"
+    assert state.effective is None
+    assert effective_device_value() is None
+    assert calls == 1
+
+    # Frozen immutable DeviceState rejects mutation.
+    with pytest.raises(AttributeError):
+        state.effective = "cpu"  # type: ignore[misc]
+
+    # Repeated call fails from latched GPU_UNAVAILABLE without re-probing.
+    with pytest.raises(DeviceUnavailableError):
+        require_gpu_device("cuda:0")
+    assert calls == 1
+    assert effective_device_value() is None
+
+
+def test_configured_normalization_and_cross_call_conflict_rejection(
+    monkeypatch,
+) -> None:
+    import sys
+    import types
+
+    mock_torch = types.ModuleType("torch")
+    mock_cuda = types.ModuleType("torch.cuda")
+    mock_cuda.is_available = lambda: True
+    mock_torch.cuda = mock_cuda
+
+    class _Tensor:
+        def item(self):
+            return 0
+
+    mock_torch.zeros = lambda *a, **kw: _Tensor()
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+    monkeypatch.setitem(sys.modules, "torch.cuda", mock_cuda)
+
+    assert effective_device(" CUDA:0 ") == "cuda:0"
+    assert effective_device("cuda:0") == "cuda:0"
+    assert device_state().status is DeviceStatus.GPU_READY
+
+    with pytest.raises(ValueError, match="conflicting configured device"):
+        effective_device("cuda:1")
+    with pytest.raises(ValueError, match="conflicting configured device"):
+        effective_device("cpu")
+    with pytest.raises(ValueError, match="non-empty"):
+        effective_device("   ")
