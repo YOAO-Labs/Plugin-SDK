@@ -5,9 +5,10 @@ import json
 import math
 import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any, Literal
+
+from yoao_plugin_sdk.trainer.files import atomic_write_json
 
 from pydantic import (
     BaseModel,
@@ -603,52 +604,6 @@ def canonical_json_bytes(payload: BaseModel | dict[str, Any]) -> bytes:
 
 def canonical_json_digest(payload: BaseModel | dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-
-
-def _fsync_directory(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(str(directory), flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
-def atomic_write_json(
-    path: str | Path,
-    payload: BaseModel | dict[str, Any],
-    *,
-    mode: int = 0o644,
-) -> None:
-    encoded = canonical_json_bytes(payload) + b"\n"
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target.parent))
-    fd_open = True
-    try:
-        stream = os.fdopen(fd, "wb")
-        fd_open = False
-        with stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, target)
-        _fsync_directory(target.parent)
-    except BaseException:
-        if fd_open:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
 
 
 def write_event_jsonl(path: str | Path, event: TrainEventV1) -> None:
