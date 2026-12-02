@@ -824,3 +824,17 @@ def test_managed_process_group_never_killpgs_after_reap_and_bounds_reap(
     stuck = _ManagedProcessGroup(_StuckProc(), reap_timeout=0.01)  # type: ignore[arg-type]
     assert stuck.reap(timeout=0.01) is None
     assert stuck.state is _ProcessGroupState.RUNNING
+
+
+def test_synthetic_dataset_images_satisfy_detector_min_dimensions(tmp_path: Path) -> None:
+    import struct
+    from yoao_plugin_sdk.trainer.check import _create_synthetic_dataset
+
+    info = _create_synthetic_dataset(tmp_path)
+    for sample in info["manifest"]["samples"]:
+        assert sample["width"] >= 32
+        assert sample["height"] >= 32
+        png = (tmp_path / sample["image_path"]).read_bytes()
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        ihdr_width, ihdr_height = struct.unpack(">II", png[16:24])
+        assert (ihdr_width, ihdr_height) == (sample["width"], sample["height"])

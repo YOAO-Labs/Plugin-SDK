@@ -206,7 +206,7 @@ def _create_synthetic_dataset(root: Path) -> dict[str, Any]:
         lbl_path = root / "labels" / split / f"{stem}.txt"
         img_path.parent.mkdir(parents=True, exist_ok=True)
         lbl_path.parent.mkdir(parents=True, exist_ok=True)
-        img_path.write_bytes(_make_solid_png(8, 8, rgb))
+        img_path.write_bytes(_make_solid_png(64, 64, rgb))
         lbl_path.write_text(label_text, encoding="utf-8")
         samples.append(
             {
@@ -216,8 +216,8 @@ def _create_synthetic_dataset(root: Path) -> dict[str, Any]:
                 "label_path": f"labels/{split}/{stem}.txt",
                 "sha256": digest_file(img_path),
                 "label_sha256": digest_file(lbl_path),
-                "width": 8,
-                "height": 8,
+                "width": 64,
+                "height": 64,
                 "size_bytes": img_path.stat().st_size,
             }
         )
