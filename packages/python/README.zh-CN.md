@@ -28,6 +28,22 @@ YOAO 统一 Python 插件开发包（`requires-python >= 3.10`），覆盖全部
 
 `[inference-runtime]` 与 `[inference]` 依赖 [YOAO](https://github.com/YOAO-Labs/YOAO) 提供的 `yoao-sdk[protocol]`；其余 extra 均可独立使用，无需安装 `yoao-sdk`。`yoao-plugin-sdk` 不会锁定 PyTorch 或 TorchVision 版本。
 
+### 性能采样
+
+`NvmlPerfHudCollector.sample_snapshot()` 返回 `PerfHudSample`。无法读取的字段为 `None`。`sample()` 和 `to_dict()` 默认省略这些字段，`to_dict(include_none=True)` 则保留。
+
+| 字段 | 含义 |
+| --- | --- |
+| `gpu_uuid` | 从选定的 NVML 句柄读取的 UUID。构造函数的 UUID 只用于选择设备，不作为读数。 |
+| `observed_device_uuid` | 从 NVML 读取的物理显卡 `GPU-*` UUID。对于 MIG 实例，只有能读取父设备句柄时才有此值。 |
+| `observed_mig_uuid` | 从选定的 MIG 实例读取的 `MIG-*` UUID。采集器不为 MIG 实例报告整卡温度或功耗。 |
+| `container_cpu_percent` | 当前进程所属 Linux cgroup 在两次采样间消耗的 CPU 时间占实际经过时间的百分比。单核满载为 100%，多核可超过 100%。首次采样没有该读数。 |
+| `container_memory_percent` | cgroup 计费内存（含页缓存）占最小可见硬限制的百分比。如果所有可见层级均未设限，分母为物理内存。 |
+| `cpu_percent`、`ram_used_mb`、`ram_total_mb`、`ram_percent` | `psutil` 提供的系统级读数，不是 cgroup 读数。 |
+| `process_rss_mb` | 当前进程的常驻内存，而非整个 cgroup 的内存。 |
+
+两项 cgroup 读数互不依赖，支持 Linux cgroup v2 以及具有相应 `cpuacct` 或 `memory` 控制器的 v1。两者均不依赖显卡或 `psutil`。CPU 计数器重置、计数器无法读取或分母未知时，不以零代替缺失值。`include_system=False` 同时关闭 cgroup 和系统级读数。
+
 ## 安装
 
 在本地源码目录（`packages/python`）中以可编辑模式安装：

@@ -28,6 +28,22 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 
 `[inference-runtime]` and `[inference]` depend on `yoao-sdk[protocol]` from [YOAO](https://github.com/YOAO-Labs/YOAO). All other extras work standalone without `yoao-sdk`. `yoao-plugin-sdk` never pins PyTorch or TorchVision.
 
+### Performance samples
+
+`NvmlPerfHudCollector.sample_snapshot()` returns a `PerfHudSample`. A missing reading is `None`. `sample()` and `to_dict()` omit missing fields. Use `to_dict(include_none=True)` to keep them.
+
+| Field | Meaning |
+| --- | --- |
+| `gpu_uuid` | UUID read from the selected NVML handle. The UUID passed to the collector selects a handle but is never a reading. |
+| `observed_device_uuid` | Physical `GPU-*` UUID read from NVML. For a MIG slice this requires a readable parent handle. |
+| `observed_mig_uuid` | `MIG-*` UUID read from the selected slice. The collector does not report board temperature or power for a slice. |
+| `container_cpu_percent` | CPU time charged to the process's Linux cgroup divided by elapsed wall time between samples. One busy core is 100%. Multiple cores can exceed 100%. The first sample has no rate. |
+| `container_memory_percent` | Bytes charged to the cgroup, including page cache, divided by the smallest visible hard memory limit. If all visible limits are unlimited, the denominator is physical RAM. |
+| `cpu_percent`, `ram_used_mb`, `ram_total_mb`, `ram_percent` | System-wide readings from `psutil`, not cgroup readings. |
+| `process_rss_mb` | Resident memory of the current process, not total cgroup memory. |
+
+The two cgroup readings work independently on Linux cgroup v2 and on v1 with the corresponding `cpuacct` or `memory` controller. Neither requires GPU hardware or `psutil`. A CPU counter reset, an unreadable counter, or an unknown denominator does not produce a zero reading. Set `include_system=False` to omit both cgroup and system readings.
+
 ## Installation
 
 Install from a local repository checkout (from `packages/python`):

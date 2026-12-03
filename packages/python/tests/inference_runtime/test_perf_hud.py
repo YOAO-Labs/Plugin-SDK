@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from yoao_plugin_sdk.inference.runtime import (
     NvmlPerfHudCollector,
     PerfHudSample,
 )
+from yoao_plugin_sdk.inference.runtime import _cgroup
 
 
 class _FakeNvml:
@@ -116,8 +118,9 @@ class _FakePsutil:
 
 def test_perf_hud_samples_gpu_name_uuid_and_optional_psutil() -> None:
     nvml = _FakeNvml(require_bytes_uuid=True)
+    selector = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     collector = NvmlPerfHudCollector(
-        environ={"AAP_PLUGIN_GPU_UUID": nvml.uuid},
+        environ={"AAP_PLUGIN_GPU_UUID": selector},
         nvml_module=nvml,
         psutil_module=_FakePsutil(),
     )
@@ -125,9 +128,11 @@ def test_perf_hud_samples_gpu_name_uuid_and_optional_psutil() -> None:
 
     data = collector.sample()
     assert collector.state is CollectorState.READY
-    assert nvml.bound_by == ("uuid", nvml.uuid.encode("utf-8"))
+    assert nvml.bound_by == ("uuid", selector.encode("utf-8"))
     assert data["gpu_device_name"] == "NVIDIA RTX 4090"
     assert data["gpu_uuid"] == nvml.uuid
+    assert data["observed_device_uuid"] == nvml.uuid
+    assert "observed_mig_uuid" not in data
     assert data["gpu_util_pct"] == 72.0
     assert data["gpu_mem_used_mb"] == 4096
     assert data["gpu_mem_total_mb"] == 24576
@@ -151,6 +156,59 @@ def test_perf_hud_samples_gpu_name_uuid_and_optional_psutil() -> None:
     collector.close()
     assert nvml.shutdown_calls == 1
     assert collector.sample() == {}
+
+
+@pytest.mark.parametrize("readable_parent", [True, False])
+@pytest.mark.parametrize(
+    "slice_uuid",
+    [
+        "MIG-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "MIG-GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/1/2",
+    ],
+)
+def test_mig_identity_never_reports_board_sensors(
+    readable_parent: bool, slice_uuid: str
+) -> None:
+    class MigNvml(_FakeNvml):
+        def nvmlDeviceGetUUID(self, handle: object) -> bytes:
+            return (self.uuid if handle == "parent" else slice_uuid).encode()
+
+        def nvmlDeviceGetDeviceHandleFromMigDeviceHandle(self, _handle: object) -> str:
+            if not readable_parent:
+                raise RuntimeError("parent not accessible")
+            return "parent"
+
+    nvml = MigNvml()
+    with NvmlPerfHudCollector(
+        gpu_uuid=slice_uuid, nvml_module=nvml, include_system=False
+    ) as collector:
+        sample = collector.sample_snapshot()
+    assert sample.gpu_uuid == sample.observed_mig_uuid == slice_uuid
+    assert sample.observed_device_uuid == (nvml.uuid if readable_parent else None)
+    assert sample.gpu_mem_used_mb == 4096
+    assert sample.gpu_temp_c is None
+    assert sample.gpu_power_w is None
+
+
+@pytest.mark.parametrize("result", [None, b"N/A"])
+def test_unreadable_uuid_does_not_echo_the_requested_selector(result: bytes | None) -> None:
+    class NoUuidNvml(_FakeNvml):
+        def nvmlDeviceGetUUID(self, _handle: object) -> bytes:
+            if result is None:
+                raise RuntimeError("UUID unavailable")
+            return result
+
+    with NvmlPerfHudCollector(
+        gpu_uuid="GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        nvml_module=NoUuidNvml(),
+        include_system=False,
+    ) as collector:
+        sample = collector.sample_snapshot()
+    assert sample.gpu_uuid is None
+    assert sample.observed_device_uuid is None
+    assert sample.observed_mig_uuid is None
+    assert "gpu_uuid" not in sample.to_dict()
+    assert sample.to_dict(include_none=True)["observed_device_uuid"] is None
 
 
 def test_perf_hud_handle_failure_rolls_back_nvml_shutdown() -> None:
@@ -215,8 +273,9 @@ def test_perf_hud_sample_and_close_are_mutually_exclusive() -> None:
     assert collector.sample() == {}
 
 
-def test_perf_hud_degrades_gracefully_without_pynvml_or_psutil(
+def test_perf_hud_degrades_gracefully_without_cgroups_pynvml_or_psutil(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     import builtins
 
@@ -228,6 +287,7 @@ def test_perf_hud_degrades_gracefully_without_pynvml_or_psutil(
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _block)
+    monkeypatch.setattr(_cgroup, "_PROC_SELF", tmp_path)
     with NvmlPerfHudCollector(environ={}) as collector:
         assert collector.sample() == {}
         assert collector.state is CollectorState.UNAVAILABLE

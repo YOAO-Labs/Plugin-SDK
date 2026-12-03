@@ -1,19 +1,18 @@
-"""Optional thread-safe NVML + container CPU/RAM PerfHud telemetry collector.
-
-Both ``pynvml`` and ``psutil`` are imported lazily inside ``try/except`` so
-this module imposes zero mandatory third-party runtime dependencies.
-"""
+"""Optional thread-safe NVML, host and Linux cgroup telemetry."""
 
 from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+
+from ._cgroup import CgroupUsage
 
 if sys.version_info >= (3, 11):
     from enum import StrEnum
@@ -53,6 +52,18 @@ def _decode_nvml_str(value: Any) -> str | None:
     return text or None
 
 
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_NVML_UUID = re.compile(rf"(?:GPU-{_UUID}|MIG-(?:{_UUID}|GPU-{_UUID}/[0-9]+/[0-9]+))")
+
+
+def _read_nvml_uuid(nvml: Any, handle: Any) -> str | None:
+    try:
+        value = _decode_nvml_str(nvml.nvmlDeviceGetUUID(handle))
+    except Exception:  # noqa: BLE001
+        return None
+    return value if value and _NVML_UUID.fullmatch(value) else None
+
+
 @dataclass(frozen=True, slots=True)
 class PerfHudSample:
     """Single point-in-time GPU and optional host/container resource snapshot."""
@@ -71,6 +82,10 @@ class PerfHudSample:
     ram_total_mb: int | None = None
     ram_percent: float | None = None
     process_rss_mb: int | None = None
+    observed_device_uuid: str | None = None
+    observed_mig_uuid: str | None = None
+    container_cpu_percent: float | None = None
+    container_memory_percent: float | None = None
 
     def to_dict(self, *, include_none: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -88,6 +103,10 @@ class PerfHudSample:
             "ram_total_mb": self.ram_total_mb,
             "ram_percent": self.ram_percent,
             "process_rss_mb": self.process_rss_mb,
+            "observed_device_uuid": self.observed_device_uuid,
+            "observed_mig_uuid": self.observed_mig_uuid,
+            "container_cpu_percent": self.container_cpu_percent,
+            "container_memory_percent": self.container_memory_percent,
         }
         if include_none:
             return payload
@@ -127,7 +146,7 @@ class NvmlPerfHudCollector:
         cleaned_uuid = resolved_uuid.strip() if isinstance(resolved_uuid, str) else ""
         self._gpu_index = gpu_index
         self._gpu_uuid: str | None = cleaned_uuid or None
-        self._include_system = bool(include_system)
+        self._cgroup = CgroupUsage() if include_system else None
         self._injected_nvml = nvml_module
         self._injected_psutil = psutil_module
 
@@ -246,13 +265,21 @@ class NvmlPerfHudCollector:
         if name is not None:
             out["gpu_device_name"] = name
 
-        try:
-            uuid_val = _decode_nvml_str(nvml.nvmlDeviceGetUUID(handle))
-            if uuid_val is not None:
-                out["gpu_uuid"] = uuid_val
-        except Exception:  # noqa: BLE001
-            if self._gpu_uuid is not None:
-                out["gpu_uuid"] = self._gpu_uuid
+        uuid = _read_nvml_uuid(nvml, handle)
+        if uuid is not None:
+            out["gpu_uuid"] = uuid
+            if uuid.startswith("GPU-"):
+                out["observed_device_uuid"] = uuid
+            else:
+                out["observed_mig_uuid"] = uuid
+                try:
+                    parent = nvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+                except Exception:  # noqa: BLE001
+                    pass
+                else:
+                    parent_uuid = _read_nvml_uuid(nvml, parent)
+                    if parent_uuid is not None and parent_uuid.startswith("GPU-"):
+                        out["observed_device_uuid"] = parent_uuid
 
         try:
             out["gpu_index"] = int(nvml.nvmlDeviceGetIndex(handle))
@@ -274,6 +301,11 @@ class NvmlPerfHudCollector:
         except Exception:  # noqa: BLE001
             pass
 
+        # An index identifies a physical NVML handle. With a UUID selector we
+        # need a successful physical UUID read before reporting board sensors.
+        if "observed_mig_uuid" in out or (uuid is None and self._gpu_uuid is not None):
+            return out
+
         try:
             temp_sensor = getattr(nvml, "NVML_TEMPERATURE_GPU", 0)
             out["gpu_temp_c"] = int(nvml.nvmlDeviceGetTemperature(handle, temp_sensor))
@@ -289,12 +321,16 @@ class NvmlPerfHudCollector:
         return out
 
     def _sample_system(self) -> dict[str, Any]:
-        if not self._include_system:
+        if self._cgroup is None:
             return {}
+        cpu, memory = self._cgroup.sample()
+        out: dict[str, Any] = {
+            "container_cpu_percent": cpu,
+            "container_memory_percent": memory,
+        }
         psutil = self._load_psutil_module()
         if psutil is None:
-            return {}
-        out: dict[str, Any] = {}
+            return out
         try:
             out["cpu_percent"] = float(psutil.cpu_percent(interval=None))
         except Exception:  # noqa: BLE001
