@@ -292,3 +292,48 @@ def test_perf_hud_degrades_gracefully_without_cgroups_pynvml_or_psutil(
         assert collector.sample() == {}
         assert collector.state is CollectorState.UNAVAILABLE
     assert collector.state is CollectorState.CLOSED
+
+
+def test_perf_hud_nvidia_smi_fallback_samples_gpu_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import shutil
+    import subprocess
+
+    real_import = builtins.__import__
+
+    def _block(name, *args, **kwargs):
+        if name == "pynvml":
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    gpu_uuid = "GPU-58863733-f399-e302-3980-de3a0ead6df1"
+    monkeypatch.setattr(builtins, "__import__", _block)
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/nvidia-smi" if cmd == "nvidia-smi" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=f"0, {gpu_uuid}, NVIDIA GeForce RTX 4060 Laptop GPU, 37, 191, 8188, 7615, 56, 3.62\n",
+            stderr="",
+        ),
+    )
+
+    with NvmlPerfHudCollector(
+        gpu_uuid=gpu_uuid,
+        include_system=False,
+        allow_nvidia_smi_fallback=True,
+        environ={"NVIDIA_VISIBLE_DEVICES": "void"},
+    ) as collector:
+        snap = collector.sample_snapshot()
+        assert collector.state is CollectorState.READY
+    assert snap.gpu_device_name == "NVIDIA GeForce RTX 4060 Laptop GPU"
+    assert snap.observed_device_uuid == gpu_uuid
+    assert snap.gpu_util_pct == 37.0
+    assert snap.gpu_mem_used_mb == 191
+    assert snap.gpu_mem_total_mb == 8188
+    assert snap.gpu_mem_free_mb == 7615
+    assert snap.gpu_temp_c == 56
+    assert snap.gpu_power_w == 3.62

@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 from collections.abc import Mapping
@@ -131,6 +133,7 @@ class NvmlPerfHudCollector:
         gpu_index: int = 0,
         gpu_uuid: str | None = None,
         include_system: bool = True,
+        allow_nvidia_smi_fallback: bool = False,
         environ: Mapping[str, str] | None = None,
         nvml_module: Any | None = None,
         psutil_module: Any | None = None,
@@ -147,6 +150,9 @@ class NvmlPerfHudCollector:
         self._gpu_index = gpu_index
         self._gpu_uuid: str | None = cleaned_uuid or None
         self._cgroup = CgroupUsage() if include_system else None
+        self._allow_nvidia_smi_fallback = bool(allow_nvidia_smi_fallback)
+        self._explicit_environ = environ is not None
+        self._environ = dict(env)
         self._injected_nvml = nvml_module
         self._injected_psutil = psutil_module
 
@@ -155,6 +161,7 @@ class NvmlPerfHudCollector:
         self._nvml: Any | None = None
         self._handle: Any | None = None
         self._nvml_initialized: bool = False
+        self._nvidia_smi_bin: str | None = None
         self._gpu_device_name: str | None = None
 
     @property
@@ -207,11 +214,30 @@ class NvmlPerfHudCollector:
                 return nvml.nvmlDeviceGetHandleByUUID(gpu_uuid.encode("utf-8"))
         return nvml.nvmlDeviceGetHandleByIndex(gpu_index)
 
+    def _visible_devices_disabled(self) -> bool:
+        if self._gpu_uuid is not None:
+            return False
+        env = self._environ if self._explicit_environ else os.environ
+        visible = env.get("NVIDIA_VISIBLE_DEVICES")
+        return visible is not None and visible.strip().lower() in {"", "none", "void"}
+
+    def _nvidia_smi_path(self) -> str | None:
+        if not self._allow_nvidia_smi_fallback or self._injected_nvml is not None:
+            return None
+        if self._visible_devices_disabled():
+            return None
+        return shutil.which("nvidia-smi")
+
     def _ensure_initialized_locked(self) -> None:
         if self._state is not CollectorState.UNINITIALIZED:
             return
         nvml = self._load_nvml_module()
         if nvml is None:
+            smi = self._nvidia_smi_path()
+            if smi is not None:
+                self._nvidia_smi_bin = smi
+                self._transition_locked(CollectorState.READY)
+                return
             self._transition_locked(CollectorState.UNAVAILABLE)
             return
         try:
@@ -244,12 +270,116 @@ class NvmlPerfHudCollector:
             self._gpu_device_name = None
         self._transition_locked(CollectorState.READY)
 
-    def _sample_gpu_locked(self) -> dict[str, Any]:
+    @staticmethod
+    def _parse_smi_int(raw: str) -> int | None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.upper() in {"N/A", "[N/A]", "[NOT SUPPORTED]"}:
+            return None
+        try:
+            return int(round(float(cleaned)))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _parse_smi_float(raw: str) -> float | None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.upper() in {"N/A", "[N/A]", "[NOT SUPPORTED]"}:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+
+    def _sample_nvidia_smi_locked(self) -> dict[str, Any]:
+        smi = self._nvidia_smi_bin
+        if not smi or self._visible_devices_disabled():
+            return {}
+        cmd = [
+            smi,
+            "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,memory.free,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ]
+        if self._gpu_uuid is not None:
+            cmd.extend(["-i", self._gpu_uuid])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+
+        chosen: list[str] | None = None
+        for line in proc.stdout.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 9:
+                continue
+            if self._gpu_uuid is not None:
+                if parts[1].lower() == self._gpu_uuid.lower():
+                    chosen = parts
+                    break
+                if chosen is None:
+                    chosen = parts
+            else:
+                idx = self._parse_smi_int(parts[0])
+                if idx == self._gpu_index:
+                    chosen = parts
+                    break
+        if chosen is None:
+            return {}
+
+        out: dict[str, Any] = {}
+        idx = self._parse_smi_int(chosen[0])
+        if idx is not None:
+            out["gpu_index"] = idx
+        uuid = chosen[1] if _NVML_UUID.fullmatch(chosen[1]) else None
+        if uuid is not None:
+            out["gpu_uuid"] = uuid
+            if uuid.startswith("GPU-"):
+                out["observed_device_uuid"] = uuid
+            else:
+                out["observed_mig_uuid"] = uuid
+        if chosen[2] and chosen[2].upper() not in {"N/A", "[N/A]"}:
+            out["gpu_device_name"] = chosen[2]
+        util = self._parse_smi_float(chosen[3])
+        if util is not None:
+            out["gpu_util_pct"] = util
+        mem_used = self._parse_smi_int(chosen[4])
+        if mem_used is not None:
+            out["gpu_mem_used_mb"] = mem_used
+        mem_total = self._parse_smi_int(chosen[5])
+        if mem_total is not None:
+            out["gpu_mem_total_mb"] = mem_total
+        mem_free = self._parse_smi_int(chosen[6])
+        if mem_free is not None:
+            out["gpu_mem_free_mb"] = mem_free
+
         if (
-            self._state is not CollectorState.READY
-            or self._nvml is None
-            or self._handle is None
+            "observed_mig_uuid" in out
+            or (self._gpu_uuid or "").startswith("MIG-")
+            or (uuid is None and self._gpu_uuid is not None)
         ):
+            return out
+
+        temp = self._parse_smi_int(chosen[7])
+        if temp is not None:
+            out["gpu_temp_c"] = temp
+        power = self._parse_smi_float(chosen[8])
+        if power is not None:
+            out["gpu_power_w"] = round(power, 2)
+        return out
+
+    def _sample_gpu_locked(self) -> dict[str, Any]:
+        if self._state is not CollectorState.READY:
+            return {}
+        if self._nvml is None or self._handle is None:
+            if self._nvidia_smi_bin is not None:
+                return self._sample_nvidia_smi_locked()
             return {}
         nvml = self._nvml
         handle = self._handle
@@ -373,6 +503,7 @@ class NvmlPerfHudCollector:
             self._nvml = None
             self._handle = None
             self._nvml_initialized = False
+            self._nvidia_smi_bin = None
             self._transition_locked(CollectorState.CLOSED)
             if initialized and nvml is not None:
                 try:
