@@ -18,7 +18,14 @@ from yoao_plugin_sdk import (
     verify_bearer_token,
 )
 from yoao_plugin_sdk.cli import main as cli_main
-from yoao_plugin_sdk.format_adapter import ImportParseResponse, ParsedAnnotation, ParsedItem
+from yoao_plugin_sdk.format_adapter import (
+    ExportFile,
+    ExportRenderRequest,
+    ExportRenderResponse,
+    ImportParseResponse,
+    ParsedAnnotation,
+    ParsedItem,
+)
 from yoao_plugin_sdk.inference import INFERENCE_PROTOCOL_VERSION, SUPPORTED_CAPABILITIES
 from yoao_plugin_sdk.notification import DeliverRequest, DeliverResult, DeliveryEnvelope
 from yoao_plugin_sdk.trainer import (
@@ -237,6 +244,22 @@ def test_auth_and_protocol_models(tmp_path: Path) -> None:
         ]
     )
     assert len(json.loads(parsed.model_dump_json())["items"]) == 1
+
+    export_req = ExportRenderRequest(
+        format_id="labelme-json",
+        media_type="image",
+        classes=["car"],
+        tasks=[{"file_path": "tasks/1/a.jpg", "width": 100, "height": 100, "annotations": []}],
+    )
+    assert export_req.protocol_version == "yoao-format-adapter/v1"
+    export_res = ExportRenderResponse(files=[ExportFile.from_bytes("a.json", b"{}")])
+    assert export_res.files[0].decoded_bytes() == b"{}"
+    with pytest.raises(ValidationError):
+        ExportFile.from_bytes("../escape.json", b"{}")
+    with pytest.raises(ValidationError):
+        ExportRenderResponse(
+            files=[ExportFile.from_bytes("a.json", b"{}"), ExportFile.from_bytes("a.json", b"{}")]
+        )
 
 
 def test_inference_extension_manifest_container_and_direct_modes(tmp_path: Path) -> None:
