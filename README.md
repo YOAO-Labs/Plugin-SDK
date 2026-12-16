@@ -9,7 +9,7 @@ This repository covers all five YOAO extension points under the `yoao-extension-
 - `inference` (`yoao-inference/v2`, container and direct modes)
 - `trainer` (`yoao-trainer/v1`)
 - `notification_channel` (`yoao-notification-channel/v1`)
-- `format_adapter` (`yoao-format-adapter/v1`)
+- `format_adapter` (`yoao-format-adapter/v1` and `yoao-format-adapter/v2`)
 - `theme` (`yoao-theme/v1`)
 
 ## Packages

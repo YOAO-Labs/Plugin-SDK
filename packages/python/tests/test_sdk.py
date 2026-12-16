@@ -19,12 +19,29 @@ from yoao_plugin_sdk import (
 )
 from yoao_plugin_sdk.cli import main as cli_main
 from yoao_plugin_sdk.format_adapter import (
+    BUILTIN_FORMAT_GROUPS,
+    BUILTIN_FORMAT_IDS,
+    FORMAT_ADAPTER_PROTOCOL,
+    FORMAT_ADAPTER_PROTOCOL_V1,
+    FORMAT_ADAPTER_PROTOCOL_V2,
+    MAX_EXPORT_FILES,
+    MAX_EXPORT_MEDIA_LAYOUT,
+    MAX_PARSED_ITEMS,
+    SUPPORTED_FORMAT_ADAPTER_PROTOCOLS,
     ExportFile,
+    ExportMediaRef,
     ExportRenderRequest,
+    ExportRenderRequestV2,
     ExportRenderResponse,
+    ExportRenderResponseV2,
+    FormatAdapterExportSpecV2,
+    FormatAdapterImportSpecV2,
     ImportParseResponse,
+    ImportParseResponseV2,
     ParsedAnnotation,
     ParsedItem,
+    SetupResponseV1,
+    SetupResponseV2,
 )
 from yoao_plugin_sdk.inference import INFERENCE_PROTOCOL_VERSION, SUPPORTED_CAPABILITIES
 from yoao_plugin_sdk.notification import DeliverRequest, DeliverResult, DeliveryEnvelope
@@ -169,7 +186,7 @@ def test_cli_trainer_example_scaffold_and_trainer_check(
 
 
 def test_manifest_rejects_shell_entrypoint_and_self_reported_source_tier() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="shell"):
         ExtensionManifestV1.model_validate(
             {
                 "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
@@ -182,7 +199,14 @@ def test_manifest_rejects_shell_entrypoint_and_self_reported_source_tier() -> No
                 "entrypoint": ["bash", "-c", "id"],
                 "capabilities": ["import"],
                 "resource": {"memory_mb": 128},
-                "extension": {},
+                "extension": {
+                    "format_id": "bad-shell",
+                    "adapter_version": "0.1.0",
+                    "manifest_version": "1",
+                    "media_types": ["image"],
+                    "option_schema": {},
+                    "allowed_egress_hosts": [],
+                },
             }
         )
     with pytest.raises(ValidationError):
@@ -949,3 +973,487 @@ def test_deliver_result_and_train_event_validators_enforce_status_and_kind_invar
     ):
         with pytest.raises(ValidationError):
             TrainEventV1.model_validate(bad_event)
+
+
+def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) -> None:
+    assert FORMAT_ADAPTER_PROTOCOL == FORMAT_ADAPTER_PROTOCOL_V1 == "yoao-format-adapter/v1"
+    assert FORMAT_ADAPTER_PROTOCOL_V2 == "yoao-format-adapter/v2"
+    assert SUPPORTED_FORMAT_ADAPTER_PROTOCOLS == frozenset(
+        {"yoao-format-adapter/v1", "yoao-format-adapter/v2"}
+    )
+    assert MAX_PARSED_ITEMS == MAX_EXPORT_MEDIA_LAYOUT == MAX_EXPORT_FILES == 10_000
+    assert "yolo" in BUILTIN_FORMAT_GROUPS
+    assert "coco" in BUILTIN_FORMAT_IDS
+
+    long_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert 64 < len(long_mime) <= 128
+
+    # Manifest accepts valid v1 and v2 format_adapter extensions, rejects v3 and invalid extensions.
+    base_manifest = {
+        "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+        "extension_point": "format_adapter",
+        "plugin_id": "yoao.format.labelme-json",
+        "version": "2.0.0",
+        "display_name": "LabelMe JSON",
+        "publisher": "YOAO Official",
+        "license": "MIT",
+        "entrypoint": ["node", "src/server.mjs"],
+        "capabilities": ["import", "export"],
+        "resource": {"memory_mb": 128},
+    }
+    valid_v1_ext = {
+        "format_id": "labelme-json",
+        "adapter_version": "1.0.0",
+        "manifest_version": "1",
+        "media_types": ["image"],
+        "option_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "ignore_unsupported_shapes": {"type": "boolean", "default": True},
+            },
+        },
+        "allowed_egress_hosts": ["api.example.com"],
+    }
+    valid_v2_ext = {
+        "format_id": "labelme-json",
+        "adapter_version": "2.0.0",
+        "manifest_version": "1",
+        "group": "labelme",
+        "group_label": "LabelMe",
+        "group_description": "LabelMe JSON desktop annotation format.",
+        "media_types": ["image"],
+        "import": {
+            "accept": [".json", long_mime],
+            "options": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "ignore_unsupported_shapes": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        "export": {
+            "options": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "include_images": {"type": "boolean", "default": False},
+                },
+            },
+            "includes_media": False,
+        },
+        "allowed_egress_hosts": [],
+    }
+    assert (
+        ExtensionManifestV1.model_validate(
+            {
+                **base_manifest,
+                "version": "1.0.0",
+                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
+                "extension": valid_v1_ext,
+            }
+        ).protocol_version
+        == FORMAT_ADAPTER_PROTOCOL_V1
+    )
+    assert (
+        ExtensionManifestV1.model_validate(
+            {
+                **base_manifest,
+                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+                "extension": valid_v2_ext,
+            }
+        ).protocol_version
+        == FORMAT_ADAPTER_PROTOCOL_V2
+    )
+    for bad_manifest in (
+        {**base_manifest, "protocol_version": "yoao-format-adapter/v3", "extension": valid_v2_ext},
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "extension": {**valid_v2_ext, "option_schema": {}},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
+            "extension": {**valid_v1_ext, "import": {"accept": [".json"], "options": {}}},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "capabilities": ["export"],
+            "extension": valid_v2_ext,
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "capabilities": ["import"],
+            "extension": valid_v2_ext,
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "extension": {**valid_v2_ext, "group": "yolo"},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "extension": {**valid_v2_ext, "format_id": "coco"},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "extension": {**valid_v2_ext, "group": None, "group_description": None},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+            "extension": {**valid_v2_ext, "allowed_egress_hosts": ["127.0.0.1"]},
+        },
+        {
+            **base_manifest,
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
+            "extension": {**valid_v1_ext, "allowed_egress_hosts": ["https://example.com"]},
+        },
+    ):
+        with pytest.raises(ValidationError):
+            ExtensionManifestV1.model_validate(bad_manifest)
+
+    # CLI scaffold emits a valid v2 format_adapter manifest.
+    scaffold_dir = tmp_path / "custom-labelme"
+    assert cli_main(["init", "--type", "format_adapter", str(scaffold_dir)]) == 0
+    scaffolded = load_manifest_file(scaffold_dir / "manifest.json")
+    assert scaffolded.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
+    assert scaffolded.extension["import"] == {"accept": [".json"], "options": {}}
+    assert scaffolded.extension["export"] == {"options": {}, "includes_media": False}
+    assert scaffolded.extension["allowed_egress_hosts"] == []
+
+    # SetupResponseV1 valid and negative checks.
+    setup_v1 = SetupResponseV1(
+        format_id="labelme-json",
+        adapter_version="1.0.0",
+        display_name="LabelMe JSON",
+        description="v1 adapter",
+        homepage="https://example.com/labelme",
+        media_types=["image"],
+        capabilities=["import", "export"],
+        option_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "ignore_unsupported_shapes": {"type": "boolean", "default": True},
+            },
+        },
+    )
+    assert setup_v1.protocol_version == FORMAT_ADAPTER_PROTOCOL_V1
+    assert setup_v1.manifest_version == "1"
+    with pytest.raises(ValidationError):
+        SetupResponseV1.model_validate(
+            {
+                **setup_v1.model_dump(),
+                "option_schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"overwrite": {"type": "boolean"}},
+                },
+            }
+        )
+    with pytest.raises(ValidationError):
+        SetupResponseV1.model_validate({**setup_v1.model_dump(), "homepage": "http://example.com"})
+
+    # SetupResponseV2 alias parsing/dumping, group, accept, and directional option schemas.
+    setup_v2_payload = {
+        "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+        "format_id": "labelme-json",
+        "adapter_version": "2.0.0",
+        "manifest_version": "1",
+        "display_name": "LabelMe JSON",
+        "description": "Zero-dependency Node.js LabelMe JSON adapter.",
+        "homepage": "https://github.com/yoao-ai/yoao-plugins",
+        "group": "labelme",
+        "group_label": "LabelMe",
+        "group_description": "LabelMe JSON desktop annotation format.",
+        "media_types": ["image"],
+        "capabilities": ["import", "export"],
+        "import": {
+            "accept": [".json", "application/json", "image/*", long_mime],
+            "options": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "ignore_unsupported_shapes": {
+                        "type": "boolean",
+                        "title": "Ignore unsupported shapes",
+                        "default": True,
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["strict", "lenient"],
+                        "default": "lenient",
+                    },
+                },
+                "required": ["mode"],
+            },
+        },
+        "export": {
+            "options": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "include_images": {
+                        "type": "boolean",
+                        "title": "Include original images",
+                        "default": False,
+                    },
+                },
+            },
+            "includes_media": False,
+        },
+    }
+    setup_v2 = SetupResponseV2.model_validate(setup_v2_payload)
+    assert setup_v2.import_spec is not None
+    assert setup_v2.import_spec.accept == [".json", "application/json", "image/*", long_mime]
+    assert setup_v2.export_spec is not None
+    assert setup_v2.export_spec.includes_media is False
+    dumped_alias = setup_v2.model_dump(by_alias=True)
+    assert "import" in dumped_alias and "export" in dumped_alias
+    assert dumped_alias["group"] == "labelme"
+
+    setup_v2_by_name = SetupResponseV2(
+        format_id="labelme-json",
+        adapter_version="2.0.0",
+        display_name="LabelMe JSON",
+        media_types=["image"],
+        capabilities=["import", "export"],
+        import_spec=FormatAdapterImportSpecV2(accept=[".json"]),
+        export_spec=FormatAdapterExportSpecV2(includes_media=True),
+    )
+    assert setup_v2_by_name.model_dump(by_alias=True)["export"]["includes_media"] is True
+
+    # SetupResponseV2 negative cases.
+    invalid_setup_v2_cases: list[dict[str, Any]] = [
+        # Reserved property 'overwrite'
+        {
+            **setup_v2_payload,
+            "import": {
+                "accept": [".json"],
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"overwrite": {"type": "boolean"}},
+                },
+            },
+        },
+        {
+            **setup_v2_payload,
+            "export": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"overwrite": {"type": "boolean"}},
+                },
+            },
+        },
+        # group_label / group_description without group
+        {**setup_v2_payload, "group": None, "group_description": None},
+        {**setup_v2_payload, "group": None, "group_label": None},
+        # Invalid or reserved built-in group / format_id
+        {**setup_v2_payload, "group": "LabelMe"},
+        {**setup_v2_payload, "group": "1bad"},
+        {**setup_v2_payload, "group": "yolo"},
+        {**setup_v2_payload, "format_id": "coco"},
+        # import / export spec without corresponding capability
+        {**setup_v2_payload, "capabilities": ["export"]},
+        {**setup_v2_payload, "capabilities": ["import"]},
+        # Bad accept entries (bad pattern, control char, duplicates, >128 chars)
+        {**setup_v2_payload, "import": {"accept": ["json"]}},
+        {**setup_v2_payload, "import": {"accept": ["*.json"]}},
+        {**setup_v2_payload, "import": {"accept": [".json\n"]}},
+        {**setup_v2_payload, "import": {"accept": [".json", ".json"]}},
+        {**setup_v2_payload, "import": {"accept": ["application/" + "a" * 117]}},
+        # Closed schema violations
+        {**setup_v2_payload, "option_schema": {}},
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "properties": {},
+                }
+            },
+        },
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"bad_type": {"type": "array"}},
+                }
+            },
+        },
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {f"p{i}": {"type": "boolean"} for i in range(9)},
+                }
+            },
+        },
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["missing"],
+                }
+            },
+        },
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"a": {"type": "string", "enum": []}},
+                }
+            },
+        },
+        {
+            **setup_v2_payload,
+            "import": {
+                "options": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "a": {"type": "string", "description": "x" * 9000},
+                    },
+                }
+            },
+        },
+    ]
+    for bad_setup in invalid_setup_v2_cases:
+        with pytest.raises(ValidationError):
+            SetupResponseV2.model_validate(bad_setup)
+
+    # ImportParseResponse supports v1 and v2; ImportParseResponseV2 pins v2.
+    assert ImportParseResponse().protocol_version == FORMAT_ADAPTER_PROTOCOL_V1
+    assert (
+        ImportParseResponse(protocol_version=FORMAT_ADAPTER_PROTOCOL_V2).protocol_version
+        == FORMAT_ADAPTER_PROTOCOL_V2
+    )
+    parse_v2 = ImportParseResponseV2(items=[])
+    assert isinstance(parse_v2, ImportParseResponse)
+    assert parse_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
+    with pytest.raises(ValidationError):
+        ImportParseResponseV2.model_validate(
+            {"protocol_version": FORMAT_ADAPTER_PROTOCOL_V1, "items": []}
+        )
+
+    # ParsedAnnotation / ParsedItem / ImportParseResponse bounds parity
+    with pytest.raises(ValidationError):
+        ParsedAnnotation(
+            class_name="car",
+            tool_unit_id="bbox",
+            geometry={"type": "bbox"},
+            source_id="s" * 129,
+        )
+    with pytest.raises(ValidationError):
+        ParsedItem(media_path="a.jpg", losses=[f"loss_{i}" for i in range(17)])
+    with pytest.raises(ValidationError):
+        ParsedItem(media_path="a.jpg", warnings=[{"code": f"w_{i}"} for i in range(33)])
+    with pytest.raises(ValidationError):
+        ImportParseResponse(items=[ParsedItem(media_path=f"{i}.jpg") for i in range(MAX_PARSED_ITEMS + 1)])
+
+    # ExportRenderRequestV2 defaults to v2 and rejects v1.
+    req_v2 = ExportRenderRequestV2(
+        format_id="labelme-json",
+        media_type="image",
+        options={"include_images": True},
+        classes=["car"],
+        tasks=[],
+    )
+    assert req_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
+    with pytest.raises(ValidationError):
+        ExportRenderRequestV2.model_validate(
+            {
+                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
+                "format_id": "labelme-json",
+                "media_type": "image",
+            }
+        )
+
+    # ExportMediaRef & ExportRenderResponseV2 valid and negative invariants.
+    uid1 = "11111111-1111-4111-8111-111111111111"
+    uid2 = "22222222-2222-4222-8222-222222222222"
+    res_v2 = ExportRenderResponseV2(
+        files=[
+            ExportFile.from_bytes("001.json", b"{}"),
+            ExportFile.from_bytes("images/001.jpg.json", b"{}"),
+        ],
+        media_layout=[
+            ExportMediaRef(task_id=uid1, path="images/001.jpg"),
+            ExportMediaRef(task_id=uid2, path="images/002.png"),
+        ],
+    )
+    assert res_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
+    assert len(res_v2.media_layout) == 2
+
+    # Bad UUID and unsafe path in ExportMediaRef
+    for bad_uid in (
+        "11111111-1111-4111-8111-11111111111A",
+        "11111111111141118111111111111111",
+        "not-a-uuid",
+    ):
+        with pytest.raises(ValidationError):
+            ExportMediaRef(task_id=bad_uid, path="images/001.jpg")
+    for bad_path in ("../escape.jpg", "/abs.jpg", "images\\a.jpg", "images//a.jpg", "images/"):
+        with pytest.raises(ValidationError):
+            ExportMediaRef(task_id=uid1, path=bad_path)
+
+    # Duplicate task_id in media_layout
+    with pytest.raises(ValidationError):
+        ExportRenderResponseV2(
+            files=[],
+            media_layout=[
+                ExportMediaRef(task_id=uid1, path="images/a.jpg"),
+                ExportMediaRef(task_id=uid1, path="images/b.jpg"),
+            ],
+        )
+
+    # Case-insensitive path collision between files and media_layout
+    with pytest.raises(ValidationError):
+        ExportRenderResponseV2(
+            files=[ExportFile.from_bytes("Images/A.JPG", b"{}")],
+            media_layout=[ExportMediaRef(task_id=uid1, path="images/a.jpg")],
+        )
+
+    # Directory-prefix collision in both orders (case-insensitive)
+    with pytest.raises(ValidationError):
+        ExportRenderResponseV2(
+            files=[ExportFile.from_bytes("images", b"{}")],
+            media_layout=[ExportMediaRef(task_id=uid1, path="images/a.jpg")],
+        )
+    with pytest.raises(ValidationError):
+        ExportRenderResponseV2(
+            files=[ExportFile.from_bytes("a/b/c.json", b"{}")],
+            media_layout=[ExportMediaRef(task_id=uid1, path="A/B")],
+        )
+
+    # Combined count exceeding MAX_EXPORT_FILES
+    with pytest.raises(ValidationError):
+        ExportRenderResponseV2(
+            files=[ExportFile.from_bytes(f"f/{i}.json", b"{}") for i in range(6000)],
+            media_layout=[
+                ExportMediaRef(
+                    task_id=f"{i:08x}-1111-4111-8111-111111111111",
+                    path=f"m/{i}.jpg",
+                )
+                for i in range(4001)
+            ],
+        )

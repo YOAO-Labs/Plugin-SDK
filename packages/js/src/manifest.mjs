@@ -29,12 +29,12 @@ export const INFERENCE_CAPABILITIES = Object.freeze([
   "managed_evaluation",
 ]);
 
-const PROTOCOL_BY_POINT = Object.freeze({
-  inference: INFERENCE_PROTOCOL_VERSION,
-  notification_channel: "yoao-notification-channel/v1",
-  format_adapter: "yoao-format-adapter/v1",
-  trainer: "yoao-trainer/v1",
-  theme: "yoao-theme/v1",
+const PROTOCOLS_BY_POINT = Object.freeze({
+  inference: Object.freeze([INFERENCE_PROTOCOL_VERSION]),
+  notification_channel: Object.freeze(["yoao-notification-channel/v1"]),
+  format_adapter: Object.freeze(["yoao-format-adapter/v1", "yoao-format-adapter/v2"]),
+  trainer: Object.freeze(["yoao-trainer/v1"]),
+  theme: Object.freeze(["yoao-theme/v1"]),
 });
 
 const CAPABILITIES_BY_POINT = Object.freeze({
@@ -84,7 +84,84 @@ const MODEL_KEYS = new Set([
 const COMPUTE_KEYS = new Set(["device", "gpu_memory_mb"]);
 const COMPAT_KEYS = new Set(["framework", "format", "runtime_device"]);
 
+const FORMAT_ADAPTER_MEDIA_TYPES = new Set(["image", "video", "lidar"]);
+const BUILTIN_FORMAT_IDS = new Set([
+  "native_json",
+  "coco",
+  "yolo",
+  "yolo-det",
+  "yolo-obb",
+  "yolo-seg",
+  "label-studio-brush",
+  "binary-png",
+  "indexed-png",
+  "video_json",
+  "yolo-frames-det",
+  "yolo-frames-seg",
+  "coco-frames-seg",
+  "davis",
+  "youtube-vos",
+  "mots",
+  "mot",
+  "kitti",
+  "nuscenes",
+  "coco-multicamera",
+  "pointmask",
+  "voc",
+]);
+const BUILTIN_FORMAT_GROUPS = new Set(["yolo"]);
+const FORMAT_ADAPTER_V1_EXTENSION_KEYS = new Set([
+  "format_id",
+  "adapter_version",
+  "manifest_version",
+  "media_types",
+  "option_schema",
+  "allowed_egress_hosts",
+]);
+const FORMAT_ADAPTER_V2_EXTENSION_KEYS = new Set([
+  "format_id",
+  "adapter_version",
+  "manifest_version",
+  "group",
+  "group_label",
+  "group_description",
+  "media_types",
+  "import",
+  "export",
+  "allowed_egress_hosts",
+]);
+const FORMAT_ADAPTER_IMPORT_KEYS = new Set(["accept", "options"]);
+const FORMAT_ADAPTER_EXPORT_KEYS = new Set(["options", "includes_media"]);
+const OPTION_SCHEMA_TOP_KEYS = new Set([
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  "title",
+  "description",
+]);
+const OPTION_SCHEMA_PROP_KEYS = new Set([
+  "type",
+  "title",
+  "description",
+  "default",
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum",
+  "enum",
+]);
+const OPTION_SCHEMA_SCALAR_TYPES = new Set(["string", "integer", "boolean"]);
+const MAX_OPTION_SCHEMA_BYTES = 8192;
+const MAX_OPTION_SCHEMA_PROPERTIES = 8;
+const MAX_OPTION_SCHEMA_ENUM = 32;
+
 const PLUGIN_ID_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
+const FORMAT_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
+const GROUP_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const ACCEPT_EXT_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
+const ACCEPT_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/(\*|[a-z0-9][a-z0-9.+_-]*)$/;
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const OCI_DIGEST_RE =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -459,6 +536,263 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
   }
 }
 
+function serializeCanonicalJson(value, label) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`${label} must contain finite JSON numbers`);
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = [];
+    for (let i = 0; i < value.length; i += 1) {
+      if (!(i in value)) {
+        throw new Error(`${label} must not contain sparse arrays`);
+      }
+      items.push(serializeCanonicalJson(value[i], label));
+    }
+    return `[${items.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`${label} must contain plain JSON values`);
+    }
+    const keys = Object.keys(value).sort();
+    const parts = keys.map(
+      (key) => `${JSON.stringify(key)}:${serializeCanonicalJson(value[key], label)}`,
+    );
+    return `{${parts.join(",")}}`;
+  }
+  throw new Error(`${label} contains unsupported JSON value`);
+}
+
+function validateOptionSchema(schema, label) {
+  assertPlainObject(schema, label);
+  if (Object.keys(schema).length === 0) {
+    return;
+  }
+  const encodedBytes = Buffer.byteLength(serializeCanonicalJson(schema, label), "utf8");
+  if (encodedBytes > MAX_OPTION_SCHEMA_BYTES) {
+    throw new Error(`${label} exceeds 8 KiB`);
+  }
+  assertAllowedKeys(schema, OPTION_SCHEMA_TOP_KEYS, label);
+  if (schema.type !== "object") {
+    throw new Error(`${label}.type must be 'object'`);
+  }
+  if (schema.additionalProperties !== false) {
+    throw new Error(`${label}.additionalProperties must be false`);
+  }
+  assertPlainObject(schema.properties, `${label}.properties`);
+  const propEntries = Object.entries(schema.properties);
+  if (propEntries.length > MAX_OPTION_SCHEMA_PROPERTIES) {
+    throw new Error(`${label}.properties must contain at most ${MAX_OPTION_SCHEMA_PROPERTIES} keys`);
+  }
+  for (const [propName, propSpec] of propEntries) {
+    if (!propName || propName.length > 64) {
+      throw new Error(`${label} property names must be 1..64 chars`);
+    }
+    if (propName === "overwrite") {
+      throw new Error(`${label} property 'overwrite' is reserved`);
+    }
+    assertPlainObject(propSpec, `${label}.properties.${propName}`);
+    assertAllowedKeys(propSpec, OPTION_SCHEMA_PROP_KEYS, `${label}.properties.${propName}`);
+    if (typeof propSpec.type !== "string" || !OPTION_SCHEMA_SCALAR_TYPES.has(propSpec.type)) {
+      throw new Error(
+        `${label}.properties.${propName} type must be string, integer, or boolean`,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(propSpec, "enum")) {
+      if (
+        !Array.isArray(propSpec.enum) ||
+        propSpec.enum.length === 0 ||
+        propSpec.enum.length > MAX_OPTION_SCHEMA_ENUM
+      ) {
+        throw new Error(`${label}.properties.${propName} enum must have 1..32 values`);
+      }
+    }
+  }
+  if (schema.required !== undefined) {
+    if (
+      !Array.isArray(schema.required) ||
+      schema.required.some(
+        (item) =>
+          typeof item !== "string" ||
+          !Object.prototype.hasOwnProperty.call(schema.properties, item),
+      )
+    ) {
+      throw new Error(`${label}.required must reference declared properties`);
+    }
+  }
+}
+
+function validateAcceptEntry(value) {
+  if (typeof value !== "string" || !value || value.length > 128) {
+    throw new Error("accept entries must be 1..128 printable ASCII characters");
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      throw new Error("accept entries must be 1..128 printable ASCII characters");
+    }
+  }
+  if (!ACCEPT_EXT_RE.test(value) && !ACCEPT_MIME_RE.test(value)) {
+    throw new Error(`invalid accept entry: ${value}`);
+  }
+}
+
+function validateEgressHost(host) {
+  if (
+    typeof host !== "string" ||
+    !host ||
+    host !== host.trim() ||
+    host.length > 253 ||
+    hasControlChars(host)
+  ) {
+    throw new Error("allowed_egress_hosts entries must be valid hostnames");
+  }
+  if (host.includes("://") || host.includes("/") || host.includes(":") || host.includes("*")) {
+    throw new Error("allowed_egress_hosts entries must be plain hostnames");
+  }
+  const lowered = host.replace(/\.+$/, "").toLowerCase();
+  if (!lowered || isForbiddenPublicHost(lowered)) {
+    throw new Error(`forbidden egress host: ${host}`);
+  }
+  if (IPV4_RE.test(lowered)) {
+    return lowered;
+  }
+  let asciiHost;
+  try {
+    asciiHost = new URL(`https://${lowered}`).hostname.toLowerCase();
+  } catch {
+    throw new Error(`invalid egress hostname: ${host}`);
+  }
+  if (
+    !asciiHost ||
+    asciiHost.length > 253 ||
+    isForbiddenPublicHost(asciiHost) ||
+    asciiHost.split(".").some((label) => !DOMAIN_LABEL_RE.test(label))
+  ) {
+    throw new Error(`invalid egress hostname: ${host}`);
+  }
+  return asciiHost;
+}
+
+function validateFormatAdapterExtension(ext, manifest, seenCaps) {
+  assertPlainObject(ext, "format_adapter extension");
+  const isV2 = manifest.protocol_version === "yoao-format-adapter/v2";
+  assertAllowedKeys(
+    ext,
+    isV2 ? FORMAT_ADAPTER_V2_EXTENSION_KEYS : FORMAT_ADAPTER_V1_EXTENSION_KEYS,
+    "format_adapter extension",
+  );
+  if (typeof ext.format_id !== "string" || !FORMAT_ID_RE.test(ext.format_id)) {
+    throw new Error("extension.format_id must match ^[a-z][a-z0-9_-]{1,63}$");
+  }
+  if (BUILTIN_FORMAT_IDS.has(ext.format_id)) {
+    throw new Error(`extension.format_id ${ext.format_id} collides with a built-in format`);
+  }
+  validatePrintableText(ext.adapter_version, 64, "extension.adapter_version");
+  if (ext.manifest_version !== undefined) {
+    validatePrintableText(ext.manifest_version, 32, "extension.manifest_version");
+  }
+  if (!Array.isArray(ext.media_types) || ext.media_types.length === 0 || ext.media_types.length > 3) {
+    throw new Error("extension.media_types must contain 1..3 entries");
+  }
+  const seenMedia = new Set();
+  for (const mediaType of ext.media_types) {
+    if (typeof mediaType !== "string" || !FORMAT_ADAPTER_MEDIA_TYPES.has(mediaType)) {
+      throw new Error(`unsupported format_adapter media_type: ${String(mediaType)}`);
+    }
+    if (seenMedia.has(mediaType)) {
+      throw new Error("extension.media_types must not contain duplicates");
+    }
+    seenMedia.add(mediaType);
+  }
+  if (ext.allowed_egress_hosts !== undefined) {
+    if (!Array.isArray(ext.allowed_egress_hosts) || ext.allowed_egress_hosts.length > 32) {
+      throw new Error("extension.allowed_egress_hosts must be an array with at most 32 entries");
+    }
+    const seenHosts = new Set();
+    for (const host of ext.allowed_egress_hosts) {
+      const normalized = validateEgressHost(host);
+      if (seenHosts.has(normalized)) {
+        throw new Error("extension.allowed_egress_hosts must not contain duplicates");
+      }
+      seenHosts.add(normalized);
+    }
+  }
+  if (!isV2) {
+    if (ext.option_schema !== undefined) {
+      validateOptionSchema(ext.option_schema, "extension.option_schema");
+    }
+    return;
+  }
+  if (ext.group !== undefined && ext.group !== null) {
+    if (typeof ext.group !== "string" || !GROUP_ID_RE.test(ext.group)) {
+      throw new Error("extension.group must match ^[a-z][a-z0-9_-]{0,63}$");
+    }
+    if (BUILTIN_FORMAT_GROUPS.has(ext.group)) {
+      throw new Error(`extension.group ${ext.group} collides with a built-in format group`);
+    }
+  }
+  if (ext.group_label !== undefined && ext.group_label !== null) {
+    validatePrintableText(ext.group_label, 64, "extension.group_label");
+  }
+  if (ext.group_description !== undefined && ext.group_description !== null) {
+    validatePrintableText(ext.group_description, 280, "extension.group_description");
+  }
+  if (
+    (ext.group === undefined || ext.group === null) &&
+    ((ext.group_label !== undefined && ext.group_label !== null) ||
+      (ext.group_description !== undefined && ext.group_description !== null))
+  ) {
+    throw new Error("extension.group_label and extension.group_description require extension.group");
+  }
+  if (ext.import !== undefined && ext.import !== null) {
+    if (!seenCaps.has("import")) {
+      throw new Error("format_adapter extension.import requires 'import' capability");
+    }
+    assertPlainObject(ext.import, "extension.import");
+    assertAllowedKeys(ext.import, FORMAT_ADAPTER_IMPORT_KEYS, "extension.import");
+    if (ext.import.accept !== undefined) {
+      if (!Array.isArray(ext.import.accept) || ext.import.accept.length > 16) {
+        throw new Error("extension.import.accept must be an array with at most 16 entries");
+      }
+      const seenAccept = new Set();
+      for (const entry of ext.import.accept) {
+        validateAcceptEntry(entry);
+        if (seenAccept.has(entry)) {
+          throw new Error("extension.import.accept must not contain duplicates");
+        }
+        seenAccept.add(entry);
+      }
+    }
+    if (ext.import.options !== undefined) {
+      validateOptionSchema(ext.import.options, "extension.import.options");
+    }
+  }
+  if (ext.export !== undefined && ext.export !== null) {
+    if (!seenCaps.has("export")) {
+      throw new Error("format_adapter extension.export requires 'export' capability");
+    }
+    assertPlainObject(ext.export, "extension.export");
+    assertAllowedKeys(ext.export, FORMAT_ADAPTER_EXPORT_KEYS, "extension.export");
+    if (ext.export.options !== undefined) {
+      validateOptionSchema(ext.export.options, "extension.export.options");
+    }
+    if (
+      ext.export.includes_media !== undefined &&
+      typeof ext.export.includes_media !== "boolean"
+    ) {
+      throw new Error("extension.export.includes_media must be a boolean");
+    }
+  }
+}
+
 export function validateManifest(manifest) {
   assertPlainObject(manifest, "manifest");
   assertAllowedKeys(manifest, TOP_LEVEL_MANIFEST_KEYS, "manifest");
@@ -466,7 +800,7 @@ export function validateManifest(manifest) {
     throw new Error(`manifest_schema must be ${EXTENSION_MANIFEST_SCHEMA}`);
   }
   const point = manifest.extension_point;
-  if (!Object.prototype.hasOwnProperty.call(PROTOCOL_BY_POINT, point)) {
+  if (!Object.prototype.hasOwnProperty.call(PROTOCOLS_BY_POINT, point)) {
     throw new Error(`unsupported extension_point: ${String(point)}`);
   }
   if (
@@ -486,10 +820,13 @@ export function validateManifest(manifest) {
     validatePrintableText(manifest.description, 280, "description");
   }
   validateHomepage(manifest.homepage);
-  if (manifest.protocol_version !== PROTOCOL_BY_POINT[point]) {
-    throw new Error(
-      `extension_point ${point} requires protocol_version ${PROTOCOL_BY_POINT[point]}`,
-    );
+  const allowedProtocols = PROTOCOLS_BY_POINT[point];
+  if (!allowedProtocols.includes(manifest.protocol_version)) {
+    const expected =
+      allowedProtocols.length === 1
+        ? allowedProtocols[0]
+        : allowedProtocols.join(" or ");
+    throw new Error(`extension_point ${point} requires protocol_version ${expected}`);
   }
   if (manifest.artifact !== undefined && manifest.artifact !== null) {
     if (typeof manifest.artifact !== "string" || !OCI_DIGEST_RE.test(manifest.artifact)) {
@@ -522,6 +859,10 @@ export function validateManifest(manifest) {
   }
   if (point === "inference") {
     validateInferenceExtension(manifest.extension, manifest, seenCaps);
+  } else if (point === "format_adapter") {
+    validateEntrypoint(manifest.entrypoint, point);
+    validateResource(manifest.resource, point);
+    validateFormatAdapterExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "theme") {
     if (manifest.entrypoint !== undefined && manifest.entrypoint !== null) {
       validateEntrypoint(manifest.entrypoint, "theme");
