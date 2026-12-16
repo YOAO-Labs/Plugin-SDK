@@ -53,7 +53,7 @@ def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
             "description": f"Custom YOAO format adapter plugin ({name}).",
             "publisher": "Custom Publisher",
             "license": "MIT",
-            "protocol_version": "yoao-format-adapter/v1",
+            "protocol_version": "yoao-format-adapter/v2",
             "entrypoint": ["python", "-m", "plugin.server"],
             "capabilities": ["import", "export"],
             "resource": {"memory_mb": 256},
@@ -62,7 +62,8 @@ def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
                 "adapter_version": "0.1.0",
                 "manifest_version": "1",
                 "media_types": ["image"],
-                "option_schema": {},
+                "import": {"accept": [".json"], "options": {}},
+                "export": {"options": {}, "includes_media": False},
                 "allowed_egress_hosts": [],
             },
         }

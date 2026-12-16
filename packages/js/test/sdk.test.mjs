@@ -298,6 +298,195 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
   );
 });
 
+test("validateManifest accepts format_adapter v1 and v2 manifests and enforces extension rules", () => {
+  const longMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  const baseFormatAdapter = {
+    manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+    extension_point: "format_adapter",
+    plugin_id: "yoao.format.labelme-json",
+    version: "2.0.0",
+    display_name: "LabelMe JSON",
+    publisher: "YOAO Official",
+    license: "MIT",
+    entrypoint: ["node", "src/server.mjs"],
+    capabilities: ["import", "export"],
+    resource: { memory_mb: 128 },
+  };
+  const validV1Ext = {
+    format_id: "labelme-json",
+    adapter_version: "1.0.0",
+    manifest_version: "1",
+    media_types: ["image"],
+    option_schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ignore_unsupported_shapes: { type: "boolean", default: true },
+      },
+    },
+    allowed_egress_hosts: ["api.example.com"],
+  };
+  const validV2Ext = {
+    format_id: "labelme-json",
+    adapter_version: "2.0.0",
+    manifest_version: "1",
+    group: "labelme",
+    group_label: "LabelMe",
+    group_description: "LabelMe JSON desktop annotation format.",
+    media_types: ["image"],
+    import: {
+      accept: [".json", longMime],
+      options: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          ignore_unsupported_shapes: { type: "boolean", default: true },
+        },
+      },
+    },
+    export: {
+      options: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          include_images: { type: "boolean", default: false },
+        },
+      },
+      includes_media: false,
+    },
+    allowed_egress_hosts: [],
+  };
+
+  const v1 = validateManifest({
+    ...baseFormatAdapter,
+    version: "1.0.0",
+    protocol_version: "yoao-format-adapter/v1",
+    extension: validV1Ext,
+  });
+  assert.equal(v1.protocol_version, "yoao-format-adapter/v1");
+
+  const v2 = validateManifest({
+    ...baseFormatAdapter,
+    protocol_version: "yoao-format-adapter/v2",
+    extension: validV2Ext,
+  });
+  assert.equal(v2.protocol_version, "yoao-format-adapter/v2");
+
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v3",
+        extension: validV2Ext,
+      }),
+    /yoao-format-adapter\/v1 or yoao-format-adapter\/v2/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: { ...validV2Ext, option_schema: {} },
+      }),
+    /unexpected key: option_schema/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v1",
+        extension: { ...validV1Ext, import: { accept: [".json"], options: {} } },
+      }),
+    /unexpected key: import/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        capabilities: ["export"],
+        extension: validV2Ext,
+      }),
+    /requires 'import' capability/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        capabilities: ["import"],
+        extension: validV2Ext,
+      }),
+    /requires 'export' capability/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: { ...validV2Ext, group: "yolo" },
+      }),
+    /collides with a built-in format group/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: { ...validV2Ext, format_id: "coco" },
+      }),
+    /collides with a built-in format/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: { ...validV2Ext, group: null, group_description: null },
+      }),
+    /require extension\.group/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: {
+          ...validV2Ext,
+          import: { accept: ["application/" + "a".repeat(117)], options: {} },
+        },
+      }),
+    /1\.\.128 printable ASCII/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: {
+          ...validV2Ext,
+          export: {
+            options: {
+              type: "object",
+              additionalProperties: false,
+              properties: { overwrite: { type: "boolean" } },
+            },
+          },
+        },
+      }),
+    /'overwrite' is reserved/,
+  );
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        protocol_version: "yoao-format-adapter/v2",
+        extension: { ...validV2Ext, allowed_egress_hosts: ["127.0.0.1"] },
+      }),
+    /forbidden egress host/,
+  );
+});
+
 test("validateThemeTokens enforces --sc-* semantic tokens and blocks CSS injection", () => {
   const ok = validateThemeTokens({
     light: { "--sc-bg": "#ffffff", "--sc-accent": "oklch(0.62 0.21 255)" },

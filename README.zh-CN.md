@@ -9,7 +9,7 @@
 - `inference`：推理服务（`yoao-inference/v2`，支持 `container` 与 `direct` 模式）
 - `trainer`：训练器（`yoao-trainer/v1`）
 - `notification_channel`：通知渠道（`yoao-notification-channel/v1`）
-- `format_adapter`：格式适配器（`yoao-format-adapter/v1`）
+- `format_adapter`：格式适配器（`yoao-format-adapter/v1` 与 `yoao-format-adapter/v2`）
 - `theme`：声明式主题（`yoao-theme/v1`）
 
 ## 包结构

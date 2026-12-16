@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import re
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -17,6 +15,21 @@ from pydantic import (
     StrictStr,
     field_validator,
     model_validator,
+)
+
+from yoao_plugin_sdk._validators import (
+    _validate_printable_text,
+    validate_egress_host,
+    validate_homepage,
+)
+from yoao_plugin_sdk.format_adapter import (
+    FORMAT_ADAPTER_PROTOCOL_V1,
+    FORMAT_ADAPTER_PROTOCOL_V2,
+    FormatAdapterExportSpecV2,
+    FormatAdapterImportSpecV2,
+    _validate_format_id,
+    _validate_group_id,
+    _validate_option_schema,
 )
 
 EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1"
@@ -65,18 +78,15 @@ OCI_DIGEST_PATTERN = re.compile(
 )
 SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 ENTRYPOINT_HEAD_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
-_NUMERIC_HOST_PATTERN = re.compile(
-    r"^(?:[0-9]+|0[xX][0-9a-fA-F]+)(?:\.(?:[0-9]+|0[xX][0-9a-fA-F]+)){0,3}$"
-)
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "fish"})
 _MAX_MANIFEST_BYTES = 65536
 
-_PROTOCOL_BY_POINT: dict[str, str] = {
-    "inference": INFERENCE_PROTOCOL_VERSION,
-    "notification_channel": "yoao-notification-channel/v1",
-    "format_adapter": "yoao-format-adapter/v1",
-    "trainer": "yoao-trainer/v1",
-    "theme": "yoao-theme/v1",
+_PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
+    "inference": (INFERENCE_PROTOCOL_VERSION,),
+    "notification_channel": ("yoao-notification-channel/v1",),
+    "format_adapter": (FORMAT_ADAPTER_PROTOCOL_V1, FORMAT_ADAPTER_PROTOCOL_V2),
+    "trainer": ("yoao-trainer/v1",),
+    "theme": ("yoao-theme/v1",),
 }
 
 _CAPABILITIES_BY_POINT: dict[str, frozenset[str]] = {
@@ -86,68 +96,6 @@ _CAPABILITIES_BY_POINT: dict[str, frozenset[str]] = {
     "trainer": frozenset({"train", "evaluate", "preview", "export_weights"}),
     "theme": frozenset({"light", "dark"}),
 }
-
-
-def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
-
-
-def _validate_printable_text(value: str, *, max_length: int, label: str) -> str:
-    cleaned = value.strip()
-    if not cleaned or len(cleaned) > max_length or _has_control_chars(value):
-        raise ValueError(f"{label} must be 1..{max_length} printable characters")
-    return cleaned
-
-
-def _is_forbidden_public_host(hostname: str) -> bool:
-    lowered = hostname.lower().rstrip(".")
-    if lowered == "localhost" or lowered.endswith(".localhost"):
-        return True
-    try:
-        addr = ipaddress.ip_address(lowered)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-    except ValueError:
-        return bool(_NUMERIC_HOST_PATTERN.fullmatch(lowered))
-    return (
-        addr.is_loopback
-        or addr.is_link_local
-        or addr.is_private
-        or addr.is_multicast
-        or addr.is_unspecified
-        or addr.is_reserved
-        or not addr.is_global
-    )
-
-
-def validate_homepage(value: str | None) -> str | None:
-    if value is None:
-        return None
-    if (
-        not value
-        or value != value.strip()
-        or len(value) > 255
-        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in value)
-    ):
-        raise ValueError("homepage must be a valid https:// URL up to 255 ASCII chars")
-    parsed = urlsplit(value)
-    if parsed.netloc.endswith(":"):
-        raise ValueError("homepage must not contain an empty port")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("homepage contains an invalid port") from exc
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError("homepage port out of range")
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or _is_forbidden_public_host(parsed.hostname)
-    ):
-        raise ValueError("homepage must be a public https:// URL")
-    return value
 
 
 def validate_entrypoint(entrypoint: list[str]) -> list[str]:
@@ -316,6 +264,128 @@ class InferenceExtensionV1(BaseModel):
         return self
 
 
+class FormatAdapterExtensionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format_id: StrictStr
+    adapter_version: StrictStr = Field(min_length=1, max_length=64)
+    manifest_version: StrictStr = Field(default="1", min_length=1, max_length=32)
+    media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
+    option_schema: dict[str, Any] = Field(default_factory=dict)
+    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
+
+    @field_validator("format_id")
+    @classmethod
+    def _validate_format_id_field(cls, value: str) -> str:
+        return _validate_format_id(value)
+
+    @field_validator("adapter_version")
+    @classmethod
+    def _validate_adapter_version(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=64, label="adapter_version")
+
+    @field_validator("manifest_version")
+    @classmethod
+    def _validate_manifest_version(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=32, label="manifest_version")
+
+    @field_validator("media_types")
+    @classmethod
+    def _validate_media_types(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("media_types must not contain duplicates")
+        return value
+
+    @field_validator("option_schema")
+    @classmethod
+    def _validate_option_schema_field(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_option_schema(value)
+
+    @field_validator("allowed_egress_hosts")
+    @classmethod
+    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
+        cleaned = [validate_egress_host(host) for host in value]
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("allowed_egress_hosts must not contain duplicates")
+        return cleaned
+
+
+class FormatAdapterExtensionV2(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format_id: StrictStr
+    adapter_version: StrictStr = Field(min_length=1, max_length=64)
+    manifest_version: StrictStr = Field(default="1", min_length=1, max_length=32)
+    group: StrictStr | None = None
+    group_label: StrictStr | None = None
+    group_description: StrictStr | None = None
+    media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
+    import_spec: FormatAdapterImportSpecV2 | None = Field(default=None, alias="import")
+    export_spec: FormatAdapterExportSpecV2 | None = Field(default=None, alias="export")
+    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
+
+    @field_validator("format_id")
+    @classmethod
+    def _validate_format_id_field(cls, value: str) -> str:
+        return _validate_format_id(value)
+
+    @field_validator("adapter_version")
+    @classmethod
+    def _validate_adapter_version(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=64, label="adapter_version")
+
+    @field_validator("manifest_version")
+    @classmethod
+    def _validate_manifest_version(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=32, label="manifest_version")
+
+    @field_validator("group")
+    @classmethod
+    def _validate_group(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_group_id(value)
+
+    @field_validator("group_label")
+    @classmethod
+    def _validate_group_label(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=64, label="group_label")
+        )
+
+    @field_validator("group_description")
+    @classmethod
+    def _validate_group_description(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=280, label="group_description")
+        )
+
+    @field_validator("media_types")
+    @classmethod
+    def _validate_media_types(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("media_types must not contain duplicates")
+        return value
+
+    @field_validator("allowed_egress_hosts")
+    @classmethod
+    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
+        cleaned = [validate_egress_host(host) for host in value]
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("allowed_egress_hosts must not contain duplicates")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_group_fields(self) -> FormatAdapterExtensionV2:
+        if self.group is None and (
+            self.group_label is not None or self.group_description is not None
+        ):
+            raise ValueError("group_label and group_description require group")
+        return self
+
+
 class ExtensionManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -390,10 +460,14 @@ class ExtensionManifestV1(BaseModel):
     def _validate_extension_point_rules(self) -> ExtensionManifestV1:
         if "source_tier" in self.extension:
             raise ValueError("manifest must not self-declare source_tier")
-        expected_protocol = _PROTOCOL_BY_POINT[self.extension_point]
-        if self.protocol_version != expected_protocol:
+        allowed_protocols = _PROTOCOLS_BY_POINT[self.extension_point]
+        if self.protocol_version not in allowed_protocols:
+            if len(allowed_protocols) == 1:
+                raise ValueError(
+                    f"extension_point {self.extension_point!r} requires protocol_version {allowed_protocols[0]!r}"
+                )
             raise ValueError(
-                f"extension_point {self.extension_point!r} requires protocol_version {expected_protocol!r}"
+                f"extension_point {self.extension_point!r} requires protocol_version in {list(allowed_protocols)!r}"
             )
         allowed_caps = _CAPABILITIES_BY_POINT[self.extension_point]
         if len(set(self.capabilities)) != len(self.capabilities):
@@ -436,6 +510,19 @@ class ExtensionManifestV1(BaseModel):
                     )
             elif self.artifact is not None:
                 raise ValueError("direct inference manifest must not carry an OCI artifact")
+        elif self.extension_point == "format_adapter":
+            if not self.entrypoint:
+                raise ValueError("format_adapter manifest requires entrypoint")
+            if self.resource is None:
+                raise ValueError("format_adapter manifest requires resource.memory_mb")
+            if self.protocol_version == FORMAT_ADAPTER_PROTOCOL_V1:
+                FormatAdapterExtensionV1.model_validate(self.extension)
+            else:
+                parsed_format_ext = FormatAdapterExtensionV2.model_validate(self.extension)
+                if parsed_format_ext.import_spec is not None and "import" not in self.capabilities:
+                    raise ValueError("format_adapter extension.import requires 'import' capability")
+                if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
+                    raise ValueError("format_adapter extension.export requires 'export' capability")
         elif self.extension_point != "theme":
             if not self.entrypoint:
                 raise ValueError(f"{self.extension_point} manifest requires entrypoint")

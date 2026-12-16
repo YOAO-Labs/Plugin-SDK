@@ -155,7 +155,7 @@ export interface NotificationChannelExtensionManifestV1 extends ExtensionManifes
 
 export interface FormatAdapterExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension_point: "format_adapter";
-  protocol_version: "yoao-format-adapter/v1";
+  protocol_version: "yoao-format-adapter/v1" | "yoao-format-adapter/v2";
   capabilities: FormatAdapterCapability[];
   entrypoint: string[];
   resource: { memory_mb: number };
