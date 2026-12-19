@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import json
 import math
@@ -616,6 +617,15 @@ def canonical_json_digest(payload: BaseModel | dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
+def trainer_entrypoint_digest(entrypoint: Sequence[str]) -> str:
+    if isinstance(entrypoint, (str, bytes)) or not isinstance(entrypoint, Sequence):
+        raise ValueError("entrypoint must be a non-empty sequence of strings")
+    items = [str(item) for item in entrypoint]
+    if not items or any(not item for item in items):
+        raise ValueError("entrypoint must be a non-empty sequence of strings")
+    return canonical_json_digest({"entrypoint": items})
+
+
 def write_event_jsonl(path: str | Path, event: TrainEventV1) -> None:
     _normalize_zero_floats(event.model_dump(mode="python", exclude_none=True))
     normalized = _normalize_zero_floats(event.model_dump(mode="json", exclude_none=True))
@@ -668,5 +678,6 @@ __all__ = [
     "atomic_write_json",
     "canonical_json_bytes",
     "canonical_json_digest",
+    "trainer_entrypoint_digest",
     "write_event_jsonl",
 ]

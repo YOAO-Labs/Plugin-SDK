@@ -5,6 +5,11 @@ export {
   INFERENCE_PROTOCOL_VERSION,
   INFERENCE_TASK_VALUES,
   INFERENCE_WIRE_PROTOCOL_VERSION,
+  TARGET_ARCH_VALUES,
+  TARGET_DEVICE_VALUES,
+  TARGET_EXECUTION_MODES,
+  TARGET_OS_VALUES,
+  validateCatalogArtifacts,
   validateManifest,
 } from "./manifest.mjs";
 export { validateThemeTokens } from "./theme.mjs";
@@ -25,6 +30,7 @@ export {
   SHA256_PATTERN,
   TRAINER_PROTOCOL_VERSION,
   canonicalJsonDigest,
+  trainerEntrypointDigest,
   validateConfigResult,
   validatePreviewReport,
   validatePreviewSpec,

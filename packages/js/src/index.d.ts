@@ -1,7 +1,11 @@
 export const EXTENSION_MANIFEST_SCHEMA: "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION: "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION: "2.0";
-export const INFERENCE_EXECUTION_MODES: readonly ["container", "direct"];
+export const INFERENCE_EXECUTION_MODES: readonly ["container", "direct", "uv_venv"];
+export const TARGET_OS_VALUES: readonly ["linux", "darwin", "windows"];
+export const TARGET_ARCH_VALUES: readonly ["amd64", "arm64"];
+export const TARGET_DEVICE_VALUES: readonly ["cpu", "cuda", "mps", "rocm"];
+export const TARGET_EXECUTION_MODES: readonly ["container", "uv_venv"];
 export const INFERENCE_TASK_VALUES: readonly [
   "detect",
   "segment",
@@ -49,7 +53,11 @@ export type ExtensionPoint =
   | "trainer"
   | "theme";
 
-export type InferenceExecutionMode = "container" | "direct";
+export type InferenceExecutionMode = "container" | "direct" | "uv_venv";
+export type TargetOs = "linux" | "darwin" | "windows";
+export type TargetArch = "amd64" | "arm64";
+export type TargetDevice = "cpu" | "cuda" | "mps" | "rocm";
+export type TargetExecutionMode = "container" | "uv_venv";
 export type InferenceTask =
   | "detect"
   | "segment"
@@ -98,6 +106,48 @@ export interface InferenceManagedModelCompatibilityV1 {
   runtime_device: "cpu" | "cuda";
 }
 
+export interface CatalogWeightAssetV1 {
+  id: string;
+  path: string;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  license?: string;
+  redistributable?: boolean;
+  auth_scope?: string | null;
+  license_terms?: string | null;
+  source_url?: string | null;
+  acquisition_instructions?: string | null;
+}
+
+export interface CatalogTargetArtifactV1 {
+  os?: TargetOs;
+  arch: TargetArch;
+  device?: TargetDevice;
+  execution_mode?: TargetExecutionMode;
+  python_version?: string | null;
+  artifact?: string | null;
+  package_url?: string | null;
+  package_sha256?: string | null;
+  lockfile?: string | null;
+  lockfile_sha256?: string | null;
+  entrypoint?: string[] | null;
+  weights?: CatalogWeightAssetV1[];
+}
+
+export interface CatalogArtifactsManifestV1 {
+  schema_version?: 1;
+  plugin_id: string;
+  version: string;
+  python_version?: string | null;
+  lockfile?: string | null;
+  lockfile_sha256?: string | null;
+  artifact?: string | null;
+  entrypoint?: string[] | null;
+  models?: string[];
+  weights?: CatalogWeightAssetV1[];
+  target_artifacts: CatalogTargetArtifactV1[];
+}
+
 export interface InferenceExtensionV1 {
   execution_mode?: InferenceExecutionMode;
   models: InferenceModelCapabilityV1[];
@@ -107,12 +157,17 @@ export interface InferenceExtensionV1 {
   asset_manifest_sha256?: string | null;
   allowed_asset_sources?: string[];
   managed_model_compatibility?: InferenceManagedModelCompatibilityV1[];
+  python_version?: string | null;
+  lockfile?: string | null;
+  lockfile_sha256?: string | null;
+  target_artifacts?: CatalogTargetArtifactV1[];
+  weights?: CatalogWeightAssetV1[];
 }
 
 export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";
 export type NotificationChannelCapability = "deliver" | "verify_address";
 export type FormatAdapterCapability = "import" | "export";
-export type ThemeCapability = "light" | "dark";
+export type ThemeCapability = "light" | "dark" | "theme.light" | "theme.dark" | "wcag-aa";
 
 export interface ExtensionManifestBaseV1 {
   manifest_schema: "yoao-extension-manifest/v1";
@@ -124,6 +179,7 @@ export interface ExtensionManifestBaseV1 {
   publisher: string;
   license: string;
   artifact?: string | null;
+  icon?: string | null;
 }
 
 export interface InferenceExtensionManifestV1 extends ExtensionManifestBaseV1 {
@@ -425,6 +481,7 @@ export type PreviewReportV1 =
   | PreviewFailedReportV1;
 
 export function validateManifest(manifest: unknown): ExtensionManifestV1;
+export function validateCatalogArtifacts(payload: unknown): CatalogArtifactsManifestV1;
 export function validateThemeTokens(themeDoc: unknown): ThemeTokensDocument;
 export function readSecret(
   env: Record<string, string | undefined> | undefined,
@@ -436,6 +493,7 @@ export function verifyBearerToken(
   expectedToken: string,
 ): boolean;
 export function canonicalJsonDigest(payload: object): string;
+export function trainerEntrypointDigest(entrypoint: readonly string[]): string;
 export function validateServingCompatibility(payload: unknown): ServingCompatibilityV1;
 export function validateTrainerCapabilities(payload: unknown): TrainerCapabilitiesV1;
 export function validateConfigResult(payload: unknown): ValidateConfigResultV1;

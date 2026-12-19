@@ -17,6 +17,8 @@ import {
   TRAINER_PROTOCOL_VERSION,
   canonicalJsonDigest,
   readSecret,
+  trainerEntrypointDigest,
+  validateCatalogArtifacts,
   validateConfigResult,
   validateManifest,
   validatePreviewReport,
@@ -776,4 +778,107 @@ test("yoao-trainer/v1 validators and canonicalJsonDigest enforce frozen contract
       }),
     /outputs must be an array/,
   );
+});
+
+test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () => {
+  assert.ok(INFERENCE_EXECUTION_MODES.includes("uv_venv"));
+
+  const uvManifest = validateManifest({
+    manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+    extension_point: "inference",
+    plugin_id: "yoao.rapidocr",
+    version: "0.1.0",
+    publisher: "YOAO Official",
+    license: "Apache-2.0",
+    protocol_version: INFERENCE_PROTOCOL_VERSION,
+    entrypoint: ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0"],
+    capabilities: ["inference", "ocr"],
+    icon: "icon.png",
+    extension: {
+      execution_mode: "uv_venv",
+      python_version: ">=3.10",
+      lockfile: "uv.lock",
+      lockfile_sha256: DIGEST_A,
+      models: [
+        {
+          id: "ocr-e2e",
+          task: "ocr",
+          is_interactive: false,
+          supported_prompts: ["none"],
+          supported_inputs: ["full_image"],
+          supported_geometric_outputs: ["polygon"],
+        },
+      ],
+      pools: { ocr: { cap: 3 } },
+      compute: { device: "cpu", gpu_memory_mb: 0 },
+    },
+  });
+  assert.equal(uvManifest.extension.execution_mode, "uv_venv");
+
+  assert.throws(
+    () =>
+      validateManifest({
+        ...uvManifest,
+        extension: { ...uvManifest.extension, lockfile_sha256: null },
+      }),
+    /lockfile_sha256/,
+  );
+
+  const catalog = validateCatalogArtifacts({
+    schema_version: 1,
+    plugin_id: "rapidocr",
+    version: "0.1.0",
+    python_version: ">=3.10",
+    lockfile: "uv.lock",
+    lockfile_sha256: DIGEST_A,
+    entrypoint: ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0"],
+    weights: [
+      {
+        id: "det.onnx",
+        path: "models/det.onnx",
+        size_bytes: 1024,
+        sha256: DIGEST_B,
+        license: "Apache-2.0",
+        redistributable: true,
+        auth_scope: "public",
+      },
+    ],
+    target_artifacts: [
+      {
+        os: "linux",
+        arch: "amd64",
+        device: "cpu",
+        execution_mode: "container",
+        artifact: "ghcr.io/yoao-labs/plugin-rapidocr:cpu",
+      },
+      {
+        os: "linux",
+        arch: "amd64",
+        device: "cpu",
+        execution_mode: "uv_venv",
+      },
+    ],
+  });
+  assert.equal(catalog.target_artifacts.length, 2);
+
+  assert.throws(
+    () =>
+      validateCatalogArtifacts({
+        ...catalog,
+        weights: [
+          {
+            id: "bad",
+            path: "models/bad.pt",
+            sha256: DIGEST_C,
+            license: "unverified",
+            redistributable: true,
+          },
+        ],
+      }),
+    /redistributable=false/,
+  );
+
+  const ep = ["yoao-trainer-ultralytics"];
+  assert.equal(trainerEntrypointDigest(ep), canonicalJsonDigest({ entrypoint: ep }));
+  assert.throws(() => trainerEntrypointDigest([]), /non-empty array/);
 });
