@@ -42,7 +42,12 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
         sdk_manifest.INFERENCE_WIRE_PROTOCOL_VERSION
         == platform_plugin.INFERENCE_WIRE_PROTOCOL_VERSION
     )
-    assert sdk_manifest.INFERENCE_EXECUTION_MODES == platform_plugin.INFERENCE_EXECUTION_MODES
+    assert set(platform_plugin.INFERENCE_EXECUTION_MODES).issubset(
+        set(sdk_manifest.INFERENCE_EXECUTION_MODES)
+    )
+    assert set(sdk_manifest.INFERENCE_EXECUTION_MODES) - set(
+        platform_plugin.INFERENCE_EXECUTION_MODES
+    ) <= {"uv_venv"}
     assert sdk_manifest.INFERENCE_CAPABILITIES == platform_plugin.INFERENCE_CAPABILITIES
     assert sdk_manifest.INFERENCE_TASK_VALUES == platform_plugin.INFERENCE_TASK_VALUES
     assert sdk_manifest.INFERENCE_TASK_VALUES == get_args(Task)
@@ -59,10 +64,42 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
         ),
         (sdk_manifest.InferenceExtensionV1, platform_plugin.InferenceExtensionV1),
     )
+    _UV_FORWARD_OPTIONAL_FIELDS = {
+        "python_version",
+        "lockfile",
+        "lockfile_sha256",
+        "target_artifacts",
+        "weights",
+    }
     for sdk_model, platform_model in pairs:
-        assert _deref_schema(sdk_model.model_json_schema()) == _deref_schema(
-            platform_model.model_json_schema()
-        ), f"JSON Schema drift between {sdk_model.__name__} and {platform_model.__name__}"
+        sdk_schema = _deref_schema(sdk_model.model_json_schema())
+        platform_schema = _deref_schema(platform_model.model_json_schema())
+        if sdk_model is sdk_manifest.InferenceExtensionV1:
+            extra_props = set(sdk_schema["properties"]) - set(platform_schema["properties"])
+            assert extra_props <= _UV_FORWARD_OPTIONAL_FIELDS
+            assert not (extra_props & set(sdk_schema.get("required", ())))
+            strip_uv = "uv_venv" not in platform_plugin.INFERENCE_EXECUTION_MODES
+            sdk_schema = {
+                **sdk_schema,
+                "properties": {
+                    key: (
+                        {
+                            **prop,
+                            "enum": [v for v in prop["enum"] if v != "uv_venv"],
+                        }
+                        if strip_uv
+                        and key == "execution_mode"
+                        and isinstance(prop, dict)
+                        and "enum" in prop
+                        else prop
+                    )
+                    for key, prop in sdk_schema["properties"].items()
+                    if key in platform_schema["properties"]
+                },
+            }
+        assert sdk_schema == platform_schema, (
+            f"JSON Schema drift between {sdk_model.__name__} and {platform_model.__name__}"
+        )
 
     sdk_envelope = sdk_manifest.ExtensionManifestV1.model_json_schema()
     platform_envelope = platform_plugin.InferenceExtensionManifestV1.model_json_schema()

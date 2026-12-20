@@ -861,22 +861,24 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   });
   assert.equal(catalog.target_artifacts.length, 2);
 
-  assert.throws(
-    () =>
-      validateCatalogArtifacts({
-        ...catalog,
-        weights: [
-          {
-            id: "bad",
-            path: "models/bad.pt",
-            sha256: DIGEST_C,
-            license: "unverified",
-            redistributable: true,
-          },
-        ],
-      }),
-    /redistributable=false/,
-  );
+  for (const restrictedLic of ["unverified", " proprietary ", " restricted "]) {
+    assert.throws(
+      () =>
+        validateCatalogArtifacts({
+          ...catalog,
+          weights: [
+            {
+              id: "bad",
+              path: "models/bad.pt",
+              sha256: DIGEST_C,
+              license: restrictedLic,
+              redistributable: true,
+            },
+          ],
+        }),
+      /redistributable=false/,
+    );
+  }
 
   const ep = ["yoao-trainer-ultralytics"];
   assert.equal(trainerEntrypointDigest(ep), canonicalJsonDigest({ entrypoint: ep }));

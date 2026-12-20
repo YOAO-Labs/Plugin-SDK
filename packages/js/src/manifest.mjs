@@ -473,7 +473,7 @@ function validateCatalogWeight(entry, label) {
   if (typeof redist !== "boolean") {
     throw new Error(`${label}.redistributable must be a boolean`);
   }
-  if (NON_REDISTRIBUTABLE_LICENSES.has(lic.toLowerCase()) && redist) {
+  if (NON_REDISTRIBUTABLE_LICENSES.has(lic.trim().toLowerCase()) && redist) {
     throw new Error(`${label} with license ${lic} must set redistributable=false`);
   }
   for (const [k, maxLen] of [
