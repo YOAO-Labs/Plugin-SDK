@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import (
@@ -43,7 +43,12 @@ EXTENSION_POINTS = (
 
 INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2"
 INFERENCE_WIRE_PROTOCOL_VERSION = "2.0"
-INFERENCE_EXECUTION_MODES = ("container", "direct")
+INFERENCE_EXECUTION_MODES = ("container", "direct", "uv_venv")
+TARGET_OS_VALUES = ("linux", "darwin", "windows")
+TARGET_ARCH_VALUES = ("amd64", "arm64")
+TARGET_DEVICE_VALUES = ("cpu", "cuda", "mps", "rocm")
+TARGET_EXECUTION_MODES = ("container", "uv_venv")
+_NON_REDISTRIBUTABLE_LICENSES = frozenset({"unverified", "restricted", "proprietary"})
 INFERENCE_TASK_VALUES = (
     "detect",
     "segment",
@@ -94,8 +99,22 @@ _CAPABILITIES_BY_POINT: dict[str, frozenset[str]] = {
     "notification_channel": frozenset({"deliver", "verify_address"}),
     "format_adapter": frozenset({"import", "export"}),
     "trainer": frozenset({"train", "evaluate", "preview", "export_weights"}),
-    "theme": frozenset({"light", "dark"}),
+    "theme": frozenset({"light", "dark", "theme.light", "theme.dark", "wcag-aa"}),
 }
+
+
+def validate_safe_relative_path(value: str, *, label: str = "path", max_length: int = 255) -> str:
+    cleaned = _validate_printable_text(value, max_length=max_length, label=label)
+    if (
+        cleaned != value
+        or "\\" in cleaned
+        or cleaned.startswith("/")
+        or cleaned.startswith("~")
+        or PurePosixPath(cleaned).is_absolute()
+        or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+    ):
+        raise ValueError(f"{label} must be a canonical relative POSIX path without traversal")
+    return cleaned
 
 
 def validate_entrypoint(entrypoint: list[str]) -> list[str]:
@@ -228,10 +247,214 @@ class InferenceManagedModelCompatibilityV1(BaseModel):
         return self
 
 
+class CatalogWeightAssetV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: StrictStr = Field(min_length=1, max_length=255)
+    path: StrictStr = Field(min_length=1, max_length=255)
+    size_bytes: StrictInt | None = Field(default=None, ge=0)
+    sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    license: StrictStr = Field(default="Apache-2.0", min_length=1, max_length=255)
+    redistributable: StrictBool = True
+    auth_scope: StrictStr | None = Field(default=None, min_length=1, max_length=128)
+    license_terms: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    source_url: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    acquisition_instructions: StrictStr | None = Field(default=None, min_length=1, max_length=1024)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=255, label="weight.id")
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        return validate_safe_relative_path(value, label="weight.path")
+
+    @field_validator("license")
+    @classmethod
+    def _validate_license(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=255, label="weight.license")
+
+    @field_validator("auth_scope")
+    @classmethod
+    def _validate_auth_scope(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_printable_text(value, max_length=128, label="weight.auth_scope")
+
+    @field_validator("license_terms")
+    @classmethod
+    def _validate_license_terms(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_printable_text(value, max_length=512, label="weight.license_terms")
+
+    @field_validator("source_url")
+    @classmethod
+    def _validate_source_url(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_printable_text(value, max_length=512, label="weight.source_url")
+
+    @field_validator("acquisition_instructions")
+    @classmethod
+    def _validate_acquisition_instructions(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=1024, label="weight.acquisition_instructions")
+        )
+
+    @model_validator(mode="after")
+    def _validate_license_redistribution(self) -> CatalogWeightAssetV1:
+        if self.license.lower() in _NON_REDISTRIBUTABLE_LICENSES and self.redistributable:
+            raise ValueError(
+                f"weight {self.id!r} with license {self.license!r} must set redistributable=False"
+            )
+        return self
+
+
+class CatalogTargetArtifactV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    os: Literal["linux", "darwin", "windows"] = "linux"
+    arch: Literal["amd64", "arm64"]
+    device: Literal["cpu", "cuda", "mps", "rocm"] = "cpu"
+    execution_mode: Literal["container", "uv_venv"] = "container"
+    python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    artifact: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    package_url: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    package_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    entrypoint: list[StrictStr] | None = None
+    weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
+
+    @field_validator("python_version")
+    @classmethod
+    def _validate_python_version(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=64, label="target.python_version")
+        )
+
+    @field_validator("artifact")
+    @classmethod
+    def _validate_artifact_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _validate_printable_text(value, max_length=512, label="target.artifact")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("target.artifact must not contain whitespace")
+        return cleaned
+
+    @field_validator("package_url")
+    @classmethod
+    def _validate_package_url(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=512, label="target.package_url")
+        )
+
+    @field_validator("lockfile")
+    @classmethod
+    def _validate_lockfile(cls, value: str | None) -> str | None:
+        return None if value is None else validate_safe_relative_path(value, label="target.lockfile")
+
+    @field_validator("entrypoint")
+    @classmethod
+    def _validate_target_entrypoint(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else validate_entrypoint(value)
+
+    @model_validator(mode="after")
+    def _validate_target_consistency(self) -> CatalogTargetArtifactV1:
+        if self.package_sha256 is not None and self.package_url is None:
+            raise ValueError("target.package_sha256 requires target.package_url")
+        if self.lockfile_sha256 is not None and self.lockfile is None:
+            raise ValueError("target.lockfile_sha256 requires target.lockfile")
+        if len({w.path for w in self.weights}) != len(self.weights):
+            raise ValueError("target.weights paths must be unique")
+        return self
+
+
+class CatalogArtifactsManifestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    plugin_id: StrictStr = Field(min_length=1, max_length=128)
+    version: StrictStr = Field(min_length=1, max_length=128)
+    python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    artifact: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    entrypoint: list[StrictStr] | None = None
+    models: list[StrictStr] = Field(default_factory=list, max_length=128)
+    weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
+    target_artifacts: list[CatalogTargetArtifactV1] = Field(min_length=1, max_length=64)
+
+    @field_validator("plugin_id")
+    @classmethod
+    def _validate_plugin_id(cls, value: str) -> str:
+        if not PLUGIN_ID_PATTERN.fullmatch(value):
+            raise ValueError("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _validate_version(cls, value: str) -> str:
+        return _validate_printable_text(value, max_length=128, label="version")
+
+    @field_validator("python_version")
+    @classmethod
+    def _validate_python_version(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else _validate_printable_text(value, max_length=64, label="python_version")
+        )
+
+    @field_validator("lockfile")
+    @classmethod
+    def _validate_lockfile(cls, value: str | None) -> str | None:
+        return None if value is None else validate_safe_relative_path(value, label="lockfile")
+
+    @field_validator("entrypoint")
+    @classmethod
+    def _validate_entrypoint(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else validate_entrypoint(value)
+
+    @model_validator(mode="after")
+    def _validate_matrix(self) -> CatalogArtifactsManifestV1:
+        if len({w.path for w in self.weights}) != len(self.weights):
+            raise ValueError("weights paths must be unique")
+        seen_targets: set[tuple[str, str, str, str, str | None]] = set()
+        for target in self.target_artifacts:
+            key = (
+                target.os,
+                target.arch,
+                target.device,
+                target.execution_mode,
+                target.python_version or self.python_version,
+            )
+            if key in seen_targets:
+                raise ValueError(f"duplicate target_artifacts entry: {key}")
+            seen_targets.add(key)
+            eff_entry = target.entrypoint or self.entrypoint
+            eff_lock = target.lockfile or self.lockfile
+            eff_lock_sha = target.lockfile_sha256 or self.lockfile_sha256
+            eff_artifact = target.artifact or self.artifact
+            if target.execution_mode == "uv_venv":
+                if not eff_entry:
+                    raise ValueError("uv_venv target requires entrypoint")
+                if not eff_lock or not eff_lock_sha:
+                    raise ValueError("uv_venv target requires lockfile and lockfile_sha256")
+            elif target.execution_mode == "container":
+                if not eff_artifact:
+                    raise ValueError("container target requires artifact")
+        return self
+
+
 class InferenceExtensionV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    execution_mode: Literal["container", "direct"] = "container"
+    execution_mode: Literal["container", "direct", "uv_venv"] = "container"
     models: list[InferenceModelCapabilityV1] = Field(min_length=1, max_length=128)
     pools: dict[str, InferencePoolTopologyV1] = Field(min_length=1, max_length=128)
     compute: InferenceComputeV1
@@ -243,6 +466,16 @@ class InferenceExtensionV1(BaseModel):
     managed_model_compatibility: list[InferenceManagedModelCompatibilityV1] = Field(
         default_factory=list
     )
+    python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    target_artifacts: list[CatalogTargetArtifactV1] = Field(default_factory=list)
+    weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
+
+    @field_validator("lockfile")
+    @classmethod
+    def _validate_lockfile(cls, value: str | None) -> str | None:
+        return None if value is None else validate_safe_relative_path(value, label="extension.lockfile")
 
     @model_validator(mode="after")
     def _validate_inference_extension(self) -> InferenceExtensionV1:
@@ -406,6 +639,7 @@ class ExtensionManifestV1(BaseModel):
     resource: ExtensionResourceV1 | None = None
     extension: dict[str, Any] = Field(default_factory=dict)
     artifact: StrictStr | None = None
+    icon: StrictStr | None = None
 
     @field_validator("plugin_id")
     @classmethod
@@ -455,6 +689,15 @@ class ExtensionManifestV1(BaseModel):
         if value is not None and not OCI_DIGEST_PATTERN.fullmatch(value):
             raise ValueError("artifact must be a digest-pinned OCI reference (@sha256:...)")
         return value
+
+    @field_validator("icon")
+    @classmethod
+    def _validate_icon(cls, value: str | None) -> str | None:
+        return (
+            None
+            if value is None
+            else validate_safe_relative_path(value, label="icon", max_length=128)
+        )
 
     @model_validator(mode="after")
     def _validate_extension_point_rules(self) -> ExtensionManifestV1:
@@ -508,6 +751,22 @@ class ExtensionManifestV1(BaseModel):
                     raise ValueError(
                         "container CUDA inference manifest requires extension.compute.gpu_memory_mb > 0"
                     )
+            elif parsed_ext.execution_mode == "uv_venv":
+                if not self.entrypoint:
+                    raise ValueError("uv_venv inference manifest requires entrypoint")
+                if parsed_ext.lockfile_sha256 is None:
+                    raise ValueError(
+                        "uv_venv inference manifest requires extension.lockfile_sha256"
+                    )
+                if (
+                    parsed_ext.compute.device == "cuda"
+                    and parsed_ext.compute.gpu_memory_mb <= 0
+                ):
+                    raise ValueError(
+                        "uv_venv CUDA inference manifest requires extension.compute.gpu_memory_mb > 0"
+                    )
+                if self.artifact is not None:
+                    raise ValueError("uv_venv inference manifest must not carry an OCI artifact")
             elif self.artifact is not None:
                 raise ValueError("direct inference manifest must not carry an OCI artifact")
         elif self.extension_point == "format_adapter":
@@ -535,9 +794,10 @@ class ExtensionManifestV1(BaseModel):
             raise ValueError("image manifest must not embed artifact before installation")
         if (
             self.extension_point == "inference"
-            and self.extension.get("execution_mode") == "direct"
+            and self.extension.get("execution_mode") in {"direct", "uv_venv"}
         ):
-            raise ValueError("direct inference manifest cannot bind an OCI artifact")
+            mode = self.extension.get("execution_mode")
+            raise ValueError(f"{mode} inference manifest cannot bind an OCI artifact")
         if not OCI_DIGEST_PATTERN.fullmatch(digest_ref):
             raise ValueError("artifact must be a digest-pinned OCI reference (@sha256:...)")
         return self.model_copy(update={"artifact": digest_ref})
@@ -552,3 +812,14 @@ def load_manifest_file(path: str | Path) -> ExtensionManifestV1:
     if not isinstance(raw, dict):
         raise ValueError("manifest must be a JSON object")
     return validate_manifest_dict(raw)
+
+
+def validate_catalog_artifacts_dict(payload: dict[str, Any]) -> CatalogArtifactsManifestV1:
+    return CatalogArtifactsManifestV1.model_validate(payload)
+
+
+def load_catalog_artifacts_file(path: str | Path) -> CatalogArtifactsManifestV1:
+    raw = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("catalog artifacts manifest must be a JSON object")
+    return validate_catalog_artifacts_dict(raw)

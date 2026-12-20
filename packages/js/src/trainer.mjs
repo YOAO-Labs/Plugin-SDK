@@ -168,6 +168,19 @@ export function canonicalJsonDigest(payload) {
   return crypto.createHash("sha256").update(encoded, "utf8").digest("hex");
 }
 
+export function trainerEntrypointDigest(entrypoint) {
+  if (!Array.isArray(entrypoint) || entrypoint.length === 0) {
+    throw new Error("entrypoint must be a non-empty array of strings");
+  }
+  const items = entrypoint.map((item) => {
+    if (typeof item !== "string" || !item) {
+      throw new Error("entrypoint must be a non-empty array of strings");
+    }
+    return item;
+  });
+  return canonicalJsonDigest({ entrypoint: items });
+}
+
 const SERVING_COMPAT_KEYS = new Set([
   "framework",
   "format",

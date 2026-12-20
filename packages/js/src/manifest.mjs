@@ -2,7 +2,12 @@ export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION = "2.0";
 
-export const INFERENCE_EXECUTION_MODES = Object.freeze(["container", "direct"]);
+export const INFERENCE_EXECUTION_MODES = Object.freeze(["container", "direct", "uv_venv"]);
+export const TARGET_OS_VALUES = Object.freeze(["linux", "darwin", "windows"]);
+export const TARGET_ARCH_VALUES = Object.freeze(["amd64", "arm64"]);
+export const TARGET_DEVICE_VALUES = Object.freeze(["cpu", "cuda", "mps", "rocm"]);
+export const TARGET_EXECUTION_MODES = Object.freeze(["container", "uv_venv"]);
+const NON_REDISTRIBUTABLE_LICENSES = new Set(["unverified", "restricted", "proprietary"]);
 export const INFERENCE_TASK_VALUES = Object.freeze([
   "detect",
   "segment",
@@ -42,7 +47,7 @@ const CAPABILITIES_BY_POINT = Object.freeze({
   notification_channel: new Set(["deliver", "verify_address"]),
   format_adapter: new Set(["import", "export"]),
   trainer: new Set(["train", "evaluate", "preview", "export_weights"]),
-  theme: new Set(["light", "dark"]),
+  theme: new Set(["light", "dark", "theme.light", "theme.dark", "wcag-aa"]),
 });
 
 const TOP_LEVEL_MANIFEST_KEYS = new Set([
@@ -61,6 +66,7 @@ const TOP_LEVEL_MANIFEST_KEYS = new Set([
   "resource",
   "extension",
   "artifact",
+  "icon",
 ]);
 const INFERENCE_TASKS = new Set(INFERENCE_TASK_VALUES);
 const INFERENCE_EXTENSION_KEYS = new Set([
@@ -72,6 +78,50 @@ const INFERENCE_EXTENSION_KEYS = new Set([
   "asset_manifest_sha256",
   "allowed_asset_sources",
   "managed_model_compatibility",
+  "python_version",
+  "lockfile",
+  "lockfile_sha256",
+  "target_artifacts",
+  "weights",
+]);
+const CATALOG_WEIGHT_KEYS = new Set([
+  "id",
+  "path",
+  "size_bytes",
+  "sha256",
+  "license",
+  "redistributable",
+  "auth_scope",
+  "license_terms",
+  "source_url",
+  "acquisition_instructions",
+]);
+const CATALOG_TARGET_KEYS = new Set([
+  "os",
+  "arch",
+  "device",
+  "execution_mode",
+  "python_version",
+  "artifact",
+  "package_url",
+  "package_sha256",
+  "lockfile",
+  "lockfile_sha256",
+  "entrypoint",
+  "weights",
+]);
+const CATALOG_ARTIFACTS_KEYS = new Set([
+  "schema_version",
+  "plugin_id",
+  "version",
+  "python_version",
+  "lockfile",
+  "lockfile_sha256",
+  "artifact",
+  "entrypoint",
+  "models",
+  "weights",
+  "target_artifacts",
 ]);
 const MODEL_KEYS = new Set([
   "id",
@@ -389,12 +439,201 @@ function validateCanonicalUniqueStrings(values, label, { minLength = 0 } = {}) {
   }
 }
 
+function validateSafeRelativePath(value, label, maxLength = 255) {
+  validatePrintableText(value, maxLength, label);
+  if (
+    value !== value.trim() ||
+    value.includes("\\") ||
+    value.startsWith("/") ||
+    value.startsWith("~") ||
+    value.split("/").some((part) => part === "" || part === "." || part === "..")
+  ) {
+    throw new Error(`${label} must be a canonical relative POSIX path without traversal`);
+  }
+}
+
+function validateCatalogWeight(entry, label) {
+  assertPlainObject(entry, label);
+  assertAllowedKeys(entry, CATALOG_WEIGHT_KEYS, label);
+  validatePrintableText(entry.id, 255, `${label}.id`);
+  validateSafeRelativePath(entry.path, `${label}.path`);
+  if (entry.size_bytes !== undefined && entry.size_bytes !== null) {
+    if (!Number.isInteger(entry.size_bytes) || entry.size_bytes < 0) {
+      throw new Error(`${label}.size_bytes must be a non-negative integer`);
+    }
+  }
+  if (entry.sha256 !== undefined && entry.sha256 !== null) {
+    if (typeof entry.sha256 !== "string" || !SHA256_HEX_RE.test(entry.sha256)) {
+      throw new Error(`${label}.sha256 must be a 64-char lowercase hex sha256`);
+    }
+  }
+  const lic = entry.license === undefined ? "Apache-2.0" : entry.license;
+  validatePrintableText(lic, 255, `${label}.license`);
+  const redist = entry.redistributable === undefined ? true : entry.redistributable;
+  if (typeof redist !== "boolean") {
+    throw new Error(`${label}.redistributable must be a boolean`);
+  }
+  if (NON_REDISTRIBUTABLE_LICENSES.has(lic.trim().toLowerCase()) && redist) {
+    throw new Error(`${label} with license ${lic} must set redistributable=false`);
+  }
+  for (const [k, maxLen] of [
+    ["auth_scope", 128],
+    ["license_terms", 512],
+    ["source_url", 512],
+    ["acquisition_instructions", 1024],
+  ]) {
+    if (entry[k] !== undefined && entry[k] !== null) {
+      validatePrintableText(entry[k], maxLen, `${label}.${k}`);
+    }
+  }
+}
+
+function validateCatalogTargetArtifact(target, label) {
+  assertPlainObject(target, label);
+  assertAllowedKeys(target, CATALOG_TARGET_KEYS, label);
+  const osName = target.os === undefined ? "linux" : target.os;
+  if (!TARGET_OS_VALUES.includes(osName)) {
+    throw new Error(`${label}.os unsupported: ${String(osName)}`);
+  }
+  if (!TARGET_ARCH_VALUES.includes(target.arch)) {
+    throw new Error(`${label}.arch unsupported: ${String(target.arch)}`);
+  }
+  const dev = target.device === undefined ? "cpu" : target.device;
+  if (!TARGET_DEVICE_VALUES.includes(dev)) {
+    throw new Error(`${label}.device unsupported: ${String(dev)}`);
+  }
+  const mode = target.execution_mode === undefined ? "container" : target.execution_mode;
+  if (!TARGET_EXECUTION_MODES.includes(mode)) {
+    throw new Error(`${label}.execution_mode unsupported: ${String(mode)}`);
+  }
+  if (target.python_version !== undefined && target.python_version !== null) {
+    validatePrintableText(target.python_version, 64, `${label}.python_version`);
+  }
+  if (target.artifact !== undefined && target.artifact !== null) {
+    validatePrintableText(target.artifact, 512, `${label}.artifact`);
+    if (/\s/.test(target.artifact)) {
+      throw new Error(`${label}.artifact must not contain whitespace`);
+    }
+  }
+  if (target.package_url !== undefined && target.package_url !== null) {
+    validatePrintableText(target.package_url, 512, `${label}.package_url`);
+  }
+  if (target.package_sha256 !== undefined && target.package_sha256 !== null) {
+    if (typeof target.package_sha256 !== "string" || !SHA256_HEX_RE.test(target.package_sha256)) {
+      throw new Error(`${label}.package_sha256 must be a 64-char lowercase hex sha256`);
+    }
+    if (!target.package_url) {
+      throw new Error(`${label}.package_sha256 requires package_url`);
+    }
+  }
+  if (target.lockfile !== undefined && target.lockfile !== null) {
+    validateSafeRelativePath(target.lockfile, `${label}.lockfile`);
+  }
+  if (target.lockfile_sha256 !== undefined && target.lockfile_sha256 !== null) {
+    if (typeof target.lockfile_sha256 !== "string" || !SHA256_HEX_RE.test(target.lockfile_sha256)) {
+      throw new Error(`${label}.lockfile_sha256 must be a 64-char lowercase hex sha256`);
+    }
+    if (!target.lockfile) {
+      throw new Error(`${label}.lockfile_sha256 requires lockfile`);
+    }
+  }
+  if (target.entrypoint !== undefined && target.entrypoint !== null) {
+    validateEntrypoint(target.entrypoint, label);
+  }
+  if (target.weights !== undefined) {
+    if (!Array.isArray(target.weights)) {
+      throw new Error(`${label}.weights must be an array`);
+    }
+    const seenPaths = new Set();
+    for (const w of target.weights) {
+      validateCatalogWeight(w, `${label}.weights`);
+      if (seenPaths.has(w.path)) {
+        throw new Error(`${label}.weights contains duplicate path: ${w.path}`);
+      }
+      seenPaths.add(w.path);
+    }
+  }
+}
+
+export function validateCatalogArtifacts(payload) {
+  assertPlainObject(payload, "catalog artifacts");
+  assertAllowedKeys(payload, CATALOG_ARTIFACTS_KEYS, "catalog artifacts");
+  if (payload.schema_version !== undefined && payload.schema_version !== 1) {
+    throw new Error("catalog artifacts schema_version must be 1");
+  }
+  if (
+    typeof payload.plugin_id !== "string" ||
+    payload.plugin_id.length > 128 ||
+    !PLUGIN_ID_RE.test(payload.plugin_id)
+  ) {
+    throw new Error("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$ (1..128)");
+  }
+  validatePrintableText(payload.version, 128, "version");
+  if (payload.python_version !== undefined && payload.python_version !== null) {
+    validatePrintableText(payload.python_version, 64, "python_version");
+  }
+  if (payload.lockfile !== undefined && payload.lockfile !== null) {
+    validateSafeRelativePath(payload.lockfile, "lockfile");
+  }
+  if (payload.lockfile_sha256 !== undefined && payload.lockfile_sha256 !== null) {
+    if (typeof payload.lockfile_sha256 !== "string" || !SHA256_HEX_RE.test(payload.lockfile_sha256)) {
+      throw new Error("lockfile_sha256 must be a 64-char lowercase hex sha256");
+    }
+  }
+  if (payload.artifact !== undefined && payload.artifact !== null) {
+    validatePrintableText(payload.artifact, 512, "artifact");
+  }
+  if (payload.entrypoint !== undefined && payload.entrypoint !== null) {
+    validateEntrypoint(payload.entrypoint, "catalog artifacts");
+  }
+  if (payload.models !== undefined) {
+    validateCanonicalUniqueStrings(payload.models, "models");
+  }
+  if (payload.weights !== undefined) {
+    if (!Array.isArray(payload.weights)) {
+      throw new Error("weights must be an array");
+    }
+    const seenPaths = new Set();
+    for (const w of payload.weights) {
+      validateCatalogWeight(w, "weights");
+      if (seenPaths.has(w.path)) {
+        throw new Error(`weights contains duplicate path: ${w.path}`);
+      }
+      seenPaths.add(w.path);
+    }
+  }
+  if (!Array.isArray(payload.target_artifacts) || payload.target_artifacts.length === 0 || payload.target_artifacts.length > 64) {
+    throw new Error("target_artifacts must contain 1..64 entries");
+  }
+  const seenTargets = new Set();
+  for (const target of payload.target_artifacts) {
+    validateCatalogTargetArtifact(target, "target_artifacts");
+    const mode = target.execution_mode === undefined ? "container" : target.execution_mode;
+    const key = `${target.os ?? "linux"}|${target.arch}|${target.device ?? "cpu"}|${mode}|${target.python_version ?? payload.python_version ?? ""}`;
+    if (seenTargets.has(key)) {
+      throw new Error(`duplicate target_artifacts entry: ${key}`);
+    }
+    seenTargets.add(key);
+    if (mode === "uv_venv") {
+      if (!(target.entrypoint || payload.entrypoint)) {
+        throw new Error("uv_venv target requires entrypoint");
+      }
+      if (!(target.lockfile || payload.lockfile) || !(target.lockfile_sha256 || payload.lockfile_sha256)) {
+        throw new Error("uv_venv target requires lockfile and lockfile_sha256");
+      }
+    } else if (!(target.artifact || payload.artifact)) {
+      throw new Error("container target requires artifact");
+    }
+  }
+  return payload;
+}
+
 function validateInferenceExtension(ext, manifest, seenCaps) {
   assertPlainObject(ext, "inference extension");
   assertAllowedKeys(ext, INFERENCE_EXTENSION_KEYS, "inference extension");
 
   const executionMode = ext.execution_mode === undefined ? "container" : ext.execution_mode;
-  if (executionMode !== "container" && executionMode !== "direct") {
+  if (!INFERENCE_EXECUTION_MODES.includes(executionMode)) {
     throw new Error(`unsupported inference execution_mode: ${String(executionMode)}`);
   }
 
@@ -514,6 +753,34 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     throw new Error("managed_evaluation capability requires managed_models capability");
   }
 
+  if (ext.python_version !== undefined && ext.python_version !== null) {
+    validatePrintableText(ext.python_version, 64, "extension.python_version");
+  }
+  if (ext.lockfile !== undefined && ext.lockfile !== null) {
+    validateSafeRelativePath(ext.lockfile, "extension.lockfile");
+  }
+  if (ext.lockfile_sha256 !== undefined && ext.lockfile_sha256 !== null) {
+    if (typeof ext.lockfile_sha256 !== "string" || !SHA256_HEX_RE.test(ext.lockfile_sha256)) {
+      throw new Error("extension.lockfile_sha256 must be a 64-char lowercase hex sha256");
+    }
+  }
+  if (ext.target_artifacts !== undefined) {
+    if (!Array.isArray(ext.target_artifacts)) {
+      throw new Error("extension.target_artifacts must be an array");
+    }
+    for (const target of ext.target_artifacts) {
+      validateCatalogTargetArtifact(target, "extension.target_artifacts");
+    }
+  }
+  if (ext.weights !== undefined) {
+    if (!Array.isArray(ext.weights)) {
+      throw new Error("extension.weights must be an array");
+    }
+    for (const weight of ext.weights) {
+      validateCatalogWeight(weight, "extension.weights");
+    }
+  }
+
   if (executionMode === "container") {
     validateEntrypoint(manifest.entrypoint, "container inference");
     validateResource(manifest.resource, "container inference");
@@ -522,6 +789,20 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     }
     if (ext.compute.device === "cuda" && gpuMemoryMb <= 0) {
       throw new Error("container CUDA inference manifest requires extension.compute.gpu_memory_mb > 0");
+    }
+  } else if (executionMode === "uv_venv") {
+    validateEntrypoint(manifest.entrypoint, "uv_venv inference");
+    if (typeof ext.lockfile_sha256 !== "string") {
+      throw new Error("uv_venv inference manifest requires extension.lockfile_sha256");
+    }
+    if (ext.compute.device === "cuda" && gpuMemoryMb <= 0) {
+      throw new Error("uv_venv CUDA inference manifest requires extension.compute.gpu_memory_mb > 0");
+    }
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("uv_venv inference manifest must not carry an OCI artifact");
+    }
+    if (manifest.resource !== undefined && manifest.resource !== null) {
+      validateResource(manifest.resource, "uv_venv inference");
     }
   } else {
     if (manifest.artifact !== undefined && manifest.artifact !== null) {
@@ -832,6 +1113,9 @@ export function validateManifest(manifest) {
     if (typeof manifest.artifact !== "string" || !OCI_DIGEST_RE.test(manifest.artifact)) {
       throw new Error("artifact must be a digest-pinned OCI reference (@sha256:...)");
     }
+  }
+  if (manifest.icon !== undefined && manifest.icon !== null) {
+    validateSafeRelativePath(manifest.icon, "icon", 128);
   }
   if (
     !Array.isArray(manifest.capabilities) ||

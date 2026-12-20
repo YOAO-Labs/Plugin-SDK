@@ -12,9 +12,14 @@ from pydantic import ValidationError
 from yoao_plugin_sdk import (
     EXTENSION_MANIFEST_SCHEMA,
     EXTENSION_POINTS,
+    CatalogArtifactsManifestV1,
+    CatalogTargetArtifactV1,
+    CatalogWeightAssetV1,
     ExtensionManifestV1,
+    load_catalog_artifacts_file,
     load_manifest_file,
     read_secret,
+    validate_catalog_artifacts_dict,
     verify_bearer_token,
 )
 from yoao_plugin_sdk.cli import main as cli_main
@@ -65,6 +70,7 @@ from yoao_plugin_sdk.trainer import (
     atomic_write_json,
     canonical_json_bytes,
     canonical_json_digest,
+    trainer_entrypoint_digest,
     write_event_jsonl,
 )
 
@@ -1457,3 +1463,165 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
                 for i in range(4001)
             ],
         )
+
+
+def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: Path) -> None:
+    uv_doc = {
+        "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+        "extension_point": "inference",
+        "plugin_id": "yoao.rapidocr",
+        "version": "0.1.0",
+        "publisher": "YOAO Official",
+        "license": "Apache-2.0",
+        "protocol_version": INFERENCE_PROTOCOL_VERSION,
+        "entrypoint": ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0"],
+        "capabilities": ["inference", "ocr", "detection"],
+        "icon": "icon.png",
+        "extension": {
+            "execution_mode": "uv_venv",
+            "python_version": ">=3.10",
+            "lockfile": "uv.lock",
+            "lockfile_sha256": DIGEST_A,
+            "models": [
+                {
+                    "id": "ocr-e2e",
+                    "task": "ocr",
+                    "is_interactive": False,
+                    "supported_prompts": ["none"],
+                    "supported_inputs": ["full_image"],
+                    "supported_geometric_outputs": ["polygon"],
+                }
+            ],
+            "pools": {"ocr": {"cap": 3}},
+            "compute": {"device": "cpu", "gpu_memory_mb": 0},
+            "weights": [
+                {
+                    "id": "v5/det/ch_PP-OCRv5_mobile_det.onnx",
+                    "path": "models/v5/det/ch_PP-OCRv5_mobile_det.onnx",
+                    "size_bytes": 4819576,
+                    "sha256": DIGEST_B,
+                    "license": "Apache-2.0",
+                    "redistributable": True,
+                    "auth_scope": "public",
+                }
+            ],
+            "target_artifacts": [
+                {
+                    "os": "linux",
+                    "arch": "amd64",
+                    "device": "cpu",
+                    "execution_mode": "uv_venv",
+                    "python_version": ">=3.10",
+                    "lockfile": "uv.lock",
+                    "lockfile_sha256": DIGEST_A,
+                    "entrypoint": ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0"],
+                }
+            ],
+        },
+    }
+    parsed = ExtensionManifestV1.model_validate(uv_doc)
+    assert parsed.icon == "icon.png"
+    with pytest.raises(ValueError, match="uv_venv inference manifest cannot bind an OCI artifact"):
+        parsed.bind_artifact(f"ghcr.io/yoao/rapidocr@sha256:{DIGEST_C}")
+
+    # Missing lockfile_sha256 on uv_venv fails
+    bad_uv = {**uv_doc, "extension": {**uv_doc["extension"], "lockfile_sha256": None}}
+    with pytest.raises(ValidationError, match="lockfile_sha256"):
+        ExtensionManifestV1.model_validate(bad_uv)
+
+    # Theme with official capabilities and icon passes
+    theme = ExtensionManifestV1.model_validate(
+        {
+            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+            "extension_point": "theme",
+            "plugin_id": "yoao.theme.github",
+            "version": "1.0.0",
+            "publisher": "YOAO Official",
+            "license": "MIT",
+            "protocol_version": "yoao-theme/v1",
+            "capabilities": ["theme.light", "theme.dark", "wcag-aa"],
+            "icon": "icon.svg",
+            "extension": {"tokens_file": "tokens.json"},
+        }
+    )
+    assert theme.icon == "icon.svg"
+
+    # CatalogArtifactsManifestV1 valid & negative checks
+    catalog_doc = {
+        "schema_version": 1,
+        "plugin_id": "rapidocr",
+        "version": "0.1.0",
+        "python_version": ">=3.10",
+        "lockfile": "uv.lock",
+        "lockfile_sha256": DIGEST_A,
+        "entrypoint": ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0"],
+        "models": ["ocr-det", "ocr-rec", "ocr-e2e"],
+        "weights": [
+            {
+                "id": "det.onnx",
+                "path": "models/det.onnx",
+                "size_bytes": 1024,
+                "sha256": DIGEST_B,
+                "license": "Apache-2.0",
+                "redistributable": True,
+                "auth_scope": "public",
+            }
+        ],
+        "target_artifacts": [
+            {
+                "os": "linux",
+                "arch": "amd64",
+                "device": "cpu",
+                "execution_mode": "container",
+                "artifact": "ghcr.io/yoao-labs/plugin-rapidocr:cpu",
+            },
+            {
+                "os": "linux",
+                "arch": "amd64",
+                "device": "cpu",
+                "execution_mode": "uv_venv",
+            },
+        ],
+    }
+    catalog_file = tmp_path / "catalog-artifacts.json"
+    catalog_file.write_text(json.dumps(catalog_doc), encoding="utf-8")
+    loaded = load_catalog_artifacts_file(catalog_file)
+    assert isinstance(loaded, CatalogArtifactsManifestV1)
+    assert isinstance(loaded.target_artifacts[0], CatalogTargetArtifactV1)
+    assert isinstance(loaded.weights[0], CatalogWeightAssetV1)
+
+    with pytest.raises(ValidationError, match="redistributable=False"):
+        validate_catalog_artifacts_dict(
+            {
+                **catalog_doc,
+                "weights": [
+                    {
+                        "id": "restricted.pt",
+                        "path": "models/restricted.pt",
+                        "sha256": DIGEST_C,
+                        "license": "unverified",
+                        "redistributable": True,
+                    }
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match="duplicate target_artifacts"):
+        validate_catalog_artifacts_dict(
+            {
+                **catalog_doc,
+                "target_artifacts": [
+                    catalog_doc["target_artifacts"][0],
+                    catalog_doc["target_artifacts"][0],
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match="canonical relative POSIX path"):
+        CatalogWeightAssetV1(id="bad", path="../escape.onnx")
+
+    # trainer_entrypoint_digest matches canonical_json_digest({"entrypoint": [...]})
+    ep = ["yoao-trainer-ultralytics"]
+    assert trainer_entrypoint_digest(ep) == canonical_json_digest({"entrypoint": ep})
+    with pytest.raises(ValueError, match="non-empty sequence"):
+        trainer_entrypoint_digest([])
+    with pytest.raises(ValueError, match="non-empty sequence"):
+        trainer_entrypoint_digest("yoao-trainer-ultralytics")

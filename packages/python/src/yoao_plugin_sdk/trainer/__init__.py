@@ -77,6 +77,7 @@ from yoao_plugin_sdk.trainer.protocol import (
     atomic_write_json,
     canonical_json_bytes,
     canonical_json_digest,
+    trainer_entrypoint_digest,
     write_event_jsonl,
 )
 from yoao_plugin_sdk.trainer.runtime import (
@@ -178,6 +179,7 @@ __all__ = [
     "run_with_signal_receipt",
     "sanitize_failure_message",
     "sync_directory",
+    "trainer_entrypoint_digest",
     "validate_frozen_manifest_core",
     "validate_sample_files",
     "validate_source_lineage",
