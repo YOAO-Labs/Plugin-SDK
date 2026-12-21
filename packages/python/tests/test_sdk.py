@@ -988,7 +988,8 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
         {"yoao-format-adapter/v1", "yoao-format-adapter/v2"}
     )
     assert MAX_PARSED_ITEMS == MAX_EXPORT_MEDIA_LAYOUT == MAX_EXPORT_FILES == 10_000
-    assert "yolo" in BUILTIN_FORMAT_GROUPS
+    reserved_groups = ("yolo", "coco", "png-mask", "mot", "native-json")
+    assert set(reserved_groups) <= BUILTIN_FORMAT_GROUPS
     assert "coco" in BUILTIN_FORMAT_IDS
 
     long_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -1096,11 +1097,14 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
             "capabilities": ["import"],
             "extension": valid_v2_ext,
         },
-        {
-            **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "extension": {**valid_v2_ext, "group": "yolo"},
-        },
+        *(
+            {
+                **base_manifest,
+                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
+                "extension": {**valid_v2_ext, "group": group},
+            }
+            for group in reserved_groups
+        ),
         {
             **base_manifest,
             "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
@@ -1266,7 +1270,7 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
         # Invalid or reserved built-in group / format_id
         {**setup_v2_payload, "group": "LabelMe"},
         {**setup_v2_payload, "group": "1bad"},
-        {**setup_v2_payload, "group": "yolo"},
+        *({**setup_v2_payload, "group": group} for group in reserved_groups),
         {**setup_v2_payload, "format_id": "coco"},
         # import / export spec without corresponding capability
         {**setup_v2_payload, "capabilities": ["export"]},

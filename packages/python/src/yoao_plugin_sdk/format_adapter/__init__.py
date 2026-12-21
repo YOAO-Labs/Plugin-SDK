@@ -55,7 +55,7 @@ BUILTIN_FORMAT_IDS = frozenset(
         "voc",
     }
 )
-BUILTIN_FORMAT_GROUPS = frozenset({"yolo"})
+BUILTIN_FORMAT_GROUPS = frozenset({"yolo", "coco", "png-mask", "mot", "native-json"})
 
 _FORMAT_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _GROUP_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")

@@ -159,7 +159,7 @@ const BUILTIN_FORMAT_IDS = new Set([
   "pointmask",
   "voc",
 ]);
-const BUILTIN_FORMAT_GROUPS = new Set(["yolo"]);
+const BUILTIN_FORMAT_GROUPS = new Set(["yolo", "coco", "png-mask", "mot", "native-json"]);
 const FORMAT_ADAPTER_V1_EXTENSION_KEYS = new Set([
   "format_id",
   "adapter_version",
