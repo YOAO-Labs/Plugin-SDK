@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import hashlib
 from ctypes import POINTER, c_int, c_size_t, c_uint, c_ulonglong, c_void_p
 from types import SimpleNamespace
 from uuid import UUID
@@ -10,6 +12,7 @@ from uuid import UUID
 import pytest
 
 from yoao_plugin_sdk.inference.runtime.uv_cuda import CudaMemoryProbe
+from yoao_plugin_sdk.inference.runtime.uv_qualification import qualify_uv_gpu
 
 _GPU = "GPU-1200abcd-3000-4234-8efe-456789abcdef"
 _POINTER = 0x7F0000001234
@@ -118,6 +121,80 @@ def cuda(monkeypatch):
         return int(pointer != _POINTER)
 
     return state
+
+
+@pytest.fixture
+def uv_package(cuda, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name, value in {
+        "YOAO_PLUGIN_GPU_UUID": _GPU,
+        "YOAO_PLUGIN_EXECUTION_MODE": "uv_venv",
+        "YOAO_PLUGIN_DEVICE": "cuda:0",
+        "CUDA_VISIBLE_DEVICES": _GPU,
+        "YOAO_PLUGIN_GPU_KEYRING_FILE": "keyring.json",
+        "YOAO_PLUGIN_INSTALLATION_ID": "installation",
+        "YOAO_PLUGIN_REGISTRY_ID": "registry",
+        "YOAO_PLUGIN_GPU_RESOURCE_ID": "resource",
+        "YOAO_PLUGIN_ASSET_MANIFEST_SHA256": "a" * 64,
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in (
+        "YOAO_PLUGIN_LOCKFILE",
+        "YOAO_PLUGIN_OCI_ARTIFACT",
+        "YOAO_PLUGIN_IMAGE_ID",
+        "YOAO_PLUGIN_QUALIFICATION_FILE",
+        "YOAO_PLUGIN_QUALIFICATION_SHA256",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "requirements.lock").write_bytes(b"decoy")
+    return tmp_path
+
+
+def _qualify():
+    return asyncio.run(
+        qualify_uv_gpu(
+            library_name="libcudart.so.12",
+            gpu_facts={"device_uuid": _GPU, "driver_version": "555.42"},
+        )
+    )
+
+
+@pytest.mark.parametrize("selected", ["uv.lock", "locks/cuda/dependencies.txt"])
+def test_qualification_hashes_selected_lockfile(uv_package, monkeypatch, selected):
+    lockfile = uv_package / selected
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    lockfile.write_bytes(b"selected\r\n")
+    monkeypatch.setenv("YOAO_PLUGIN_LOCKFILE", selected)
+
+    report = _qualify().report
+
+    assert report["lockfile_sha256"] == hashlib.sha256(b"selected\r\n").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "selected",
+    [
+        None,
+        "",
+        "missing.lock",
+        "locks",
+        "locks/../requirements.lock",
+        "link.lock",
+        "linked/cuda.lock",
+        "{root}/requirements.lock",
+    ],
+)
+def test_qualification_rejects_invalid_lockfile(uv_package, monkeypatch, selected):
+    locks = uv_package / "locks"
+    locks.mkdir()
+    (locks / "cuda.lock").write_bytes(b"cuda")
+    (uv_package / "link.lock").symlink_to(locks / "cuda.lock")
+    (uv_package / "linked").symlink_to(locks)
+    if selected is not None:
+        monkeypatch.setenv("YOAO_PLUGIN_LOCKFILE", selected.format(root=uv_package))
+
+    with pytest.raises(RuntimeError, match="YOAO_PLUGIN_LOCKFILE"):
+        _qualify()
 
 
 @pytest.mark.parametrize(

@@ -5,9 +5,10 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import stat
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -16,8 +17,33 @@ from yoao_lifecycle_contract import (
     MIN_WORKING_SET_RECOVERY_RATIO,
 )
 
+from yoao_plugin_sdk.manifest import validate_safe_relative_path
+
 from .managed_pool import BuildArtifact, ManagedLruPool, ManagedPoolBusyError
 from .uv_cuda import CudaMemoryProbe
+
+
+def _lockfile_sha256(selected: str) -> str:
+    try:
+        path = validate_safe_relative_path(selected, label="YOAO_PLUGIN_LOCKFILE")
+        *directories, filename = path.split("/")
+        with ExitStack() as stack:
+            # Pin each directory so a replaced path cannot redirect the read.
+            parent = None
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            for directory in directories:
+                parent = os.open(directory, flags | os.O_DIRECTORY, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(filename, flags | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError("YOAO_PLUGIN_LOCKFILE must name a regular file")
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1024 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except (ValueError, OSError) as exc:
+        raise RuntimeError("Invalid or unreadable YOAO_PLUGIN_LOCKFILE") from exc
 
 
 def _cycle(before: int, loaded: int, after: int) -> list[int]:
@@ -96,7 +122,7 @@ async def qualify_uv_gpu(
         or env.get("YOAO_PLUGIN_QUALIFICATION_SHA256")
     ):
         raise RuntimeError("Invalid uv CUDA qualification binding")
-    lock_sha = hashlib.sha256(Path("requirements.lock").read_bytes()).hexdigest()
+    lock_sha = _lockfile_sha256(env.get("YOAO_PLUGIN_LOCKFILE", ""))
     report = {
         "boot_id": str(uuid4()),
         "pid": os.getpid(),
