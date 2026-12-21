@@ -23,6 +23,7 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 - `[inference]` (`yoao_plugin_sdk.inference`, `yoao_plugin_sdk.inference.authoring`): framework-independent detection authoring API (`Detection`, `DetectionConfig`, `DetectionModel`, `DetectionProvider`, `create_detection_app`, `load_manifest`) and `yoao-plugin` `dev`, `check`, and `build` commands.
 - `[mask]` (`yoao_plugin_sdk.inference.mask_utils`): `mask_to_polygon`, `mask_to_multi_polygon`, `mask_to_preview_polygon`, `normalize_coords`, COCO RLE codecs (`encode_coco_rle`, `decode_coco_rle`, `validate_coco_rle`), and prompt adapters.
 - `[qualification]` (`yoao_plugin_sdk.inference.runtime.qualification_http`): ephemeral loopback HTTP client and route-admission helper for local qualification runs.
+- For a managed, weight-free uv installation, call `inference.runtime.uv_qualification.qualify_uv_gpu` at startup. It checks the CUDA device UUID and measures two pool allocation and release cycles. Bind its `boot_id` to `ManagedGpuLifecycle`. Inside the serialized, admitted builder, call `verify_model` with a verified model identity and a cold builder before serving that model. This does not qualify an OCI image or replace signed GPU admission.
 - `[notification]`: adds `httpx` for notification channel HTTP servers.
 - `[trainer]` and `[format]`: extension-point extras with no extra runtime dependencies beyond the base package.
 

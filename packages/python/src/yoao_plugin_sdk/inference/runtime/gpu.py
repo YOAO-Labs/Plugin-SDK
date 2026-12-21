@@ -144,7 +144,9 @@ def physical_gpu_identity(
     return {}
 
 
-def observed_single_nvidia_gpu(expected_uuid: str) -> dict[str, str | int]:
+def observed_single_nvidia_gpu(
+    expected_uuid: str, *, query_by_uuid: bool = False
+) -> dict[str, str | int]:
     """Read and bind actual visible hardware facts without a Torch dependency."""
     if (
         re.fullmatch(
@@ -158,6 +160,7 @@ def observed_single_nvidia_gpu(expected_uuid: str) -> dict[str, str | int]:
         output = subprocess.check_output(
             [
                 "nvidia-smi",
+                *(["--id", expected_uuid] if query_by_uuid else []),
                 "--query-gpu=uuid,memory.total,driver_version",
                 "--format=csv,noheader,nounits",
             ],

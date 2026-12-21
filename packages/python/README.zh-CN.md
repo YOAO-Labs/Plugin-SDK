@@ -20,6 +20,7 @@ YOAO 统一 Python 插件开发包（`requires-python >= 3.10`），覆盖全部
 ### 可选依赖（extras）
 
 - `[inference-runtime]`（`yoao_plugin_sdk.inference.runtime`）：`ManagedLruPool`、`TrackerSessionManager`、`ManagedGpuLifecycle`、设备与 GPU 工具、生命周期证据辅助及 `plugin_service` 路由与鉴权集成。
+- 不预装权重的托管 uv 服务启动时调用 `inference.runtime.uv_qualification.qualify_uv_gpu`，核对 CUDA 设备 UUID 并测量两轮池分配与释放。将返回的 `boot_id` 绑定到 `ManagedGpuLifecycle`。在通过准入的串行构建器内，先用已核验的模型身份与冷启动构建函数调用 `verify_model`，再提供该模型的服务。该检查不能替代容器镜像资格验证或 GPU 签名准入。
 - `[inference]`（`yoao_plugin_sdk.inference`、`yoao_plugin_sdk.inference.authoring`）：框架无关的检测插件开发接口（`Detection`、`DetectionConfig`、`DetectionModel`、`DetectionProvider`、`create_detection_app`、`load_manifest`）以及 `yoao-plugin` 的 `dev`、`check`、`build` 命令。
 - `[mask]`（`yoao_plugin_sdk.inference.mask_utils`）：掩码转多边形（`mask_to_polygon`、`mask_to_multi_polygon`、`mask_to_preview_polygon`）、坐标归一化（`normalize_coords`）、COCO RLE 编解码（`encode_coco_rle`、`decode_coco_rle`、`validate_coco_rle`）及提示适配器。
 - `[qualification]`（`yoao_plugin_sdk.inference.runtime.qualification_http`）：用于本地准入验证的环回 HTTP 客户端与路由准入辅助。
