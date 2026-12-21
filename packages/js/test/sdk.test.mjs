@@ -421,15 +421,17 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
       }),
     /requires 'export' capability/,
   );
-  assert.throws(
-    () =>
-      validateManifest({
-        ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, group: "yolo" },
-      }),
-    /collides with a built-in format group/,
-  );
+  for (const group of ["yolo", "coco", "png-mask", "mot", "native-json"]) {
+    assert.throws(
+      () =>
+        validateManifest({
+          ...baseFormatAdapter,
+          protocol_version: "yoao-format-adapter/v2",
+          extension: { ...validV2Ext, group },
+        }),
+      /collides with a built-in format group/,
+    );
+  }
   assert.throws(
     () =>
       validateManifest({
