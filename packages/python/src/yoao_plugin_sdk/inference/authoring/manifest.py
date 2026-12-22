@@ -5,4 +5,9 @@ from yoao_inference_contract.plugin import PluginManifest, parse_inference_manif
 
 
 def load_manifest(path: str | Path) -> PluginManifest:
-    return parse_inference_manifest(Path(path).read_text(encoding="utf-8"))
+    target = Path(path)
+    if target.name == "yoao-plugin.json":
+        raise ValueError(
+            "legacy yoao-plugin.json is unsupported; use manifest.json with yoao-extension-manifest/v1"
+        )
+    return parse_inference_manifest(target.read_text(encoding="utf-8"))

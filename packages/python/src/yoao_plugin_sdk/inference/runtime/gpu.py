@@ -13,8 +13,6 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
-from yoao_plugin_sdk.inference.runtime.environment import migrated_value
-
 
 _VISIBLE_DEVICE_ENV_NAMES = (
     "NVIDIA_VISIBLE_DEVICES",
@@ -26,13 +24,10 @@ _VISIBLE_DEVICE_ENV_NAMES = (
 _NO_DEVICE_VALUES = {"", "-1", "none", "void"}
 _NVIDIA_ALL_DEVICE_VALUES = {"all", "nvidia.com/gpu=all"}
 _PHYSICAL_DEVICE_TOKEN_ENV_NAME = "GPU_PHYSICAL_DEVICE_TOKEN"
-_RETIRED_PHYSICAL_DEVICE_TOKEN_ENV_NAME = "AAP_GPU_PHYSICAL_DEVICE_TOKEN"
 
 
 def _physical_device_token(values: Mapping[str, str]) -> str | None:
-    return migrated_value(
-        values, _PHYSICAL_DEVICE_TOKEN_ENV_NAME, _RETIRED_PHYSICAL_DEVICE_TOKEN_ENV_NAME
-    )
+    return values.get(_PHYSICAL_DEVICE_TOKEN_ENV_NAME)
 
 
 def _physical_identity_from_token(

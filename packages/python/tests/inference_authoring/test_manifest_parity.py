@@ -126,7 +126,7 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
     }
 
 
-def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path: Path) -> None:
+def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(tmp_path: Path) -> None:
     artifact = f"registry.example/yolo@sha256:{DIGEST_B}"
     layered_direct = {
         "manifest_schema": sdk_manifest.EXTENSION_MANIFEST_SCHEMA,
@@ -157,15 +157,23 @@ def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path:
             ],
         },
     }
-    v1_file = tmp_path / "v1.json"
+    v1_file = tmp_path / "manifest.json"
     v1_file.write_text(json.dumps(layered_direct), encoding="utf-8")
     loaded_v1 = load_manifest(v1_file)
     assert loaded_v1.execution_mode == "direct"
     assert loaded_v1.artifact is None
 
-    roundtrip_v1_file = tmp_path / "roundtrip-v1.json"
-    roundtrip_v1_file.write_text(loaded_v1.model_dump_json(), encoding="utf-8")
-    assert load_manifest(roundtrip_v1_file) == loaded_v1
+    legacy_named = tmp_path / "yoao-plugin.json"
+    legacy_named.write_text(json.dumps(layered_direct), encoding="utf-8")
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        load_manifest(legacy_named)
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        sdk_manifest.load_manifest_file(legacy_named)
+
+    projected_file = tmp_path / "projected.json"
+    projected_file.write_text(loaded_v1.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="layered"):
+        load_manifest(projected_file)
 
     legacy_flat = {
         "plugin_id": "legacy.det",
@@ -194,13 +202,14 @@ def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path:
     }
     legacy_file = tmp_path / "legacy.json"
     legacy_file.write_text(json.dumps(legacy_flat), encoding="utf-8")
-    loaded_legacy = load_manifest(legacy_file)
-    assert loaded_legacy.artifact == artifact
-    assert set(loaded_legacy.model_dump(mode="json")) == set(legacy_flat)
+    with pytest.raises(ValueError, match="manifest_schema|flat"):
+        load_manifest(legacy_file)
+    with pytest.raises(ValidationError, match="flat"):
+        sdk_manifest.ExtensionManifestV1.model_validate(legacy_flat)
 
-    roundtrip_legacy_file = tmp_path / "roundtrip-legacy.json"
-    roundtrip_legacy_file.write_text(loaded_legacy.model_dump_json(), encoding="utf-8")
-    assert load_manifest(roundtrip_legacy_file) == loaded_legacy
+    missing_schema = {k: v for k, v in layered_direct.items() if k != "manifest_schema"}
+    with pytest.raises(ValidationError, match="manifest_schema"):
+        sdk_manifest.ExtensionManifestV1.model_validate(missing_schema)
 
     missing_format = json.loads(json.dumps(layered_direct))
     del missing_format["extension"]["managed_model_compatibility"][0]["format"]

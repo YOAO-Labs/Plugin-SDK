@@ -2,8 +2,6 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
-import os
-from pathlib import Path
 import secrets
 import socket
 import time
@@ -12,7 +10,7 @@ import uuid
 import httpx
 import jwt
 import uvicorn
-from yoao_plugin_sdk.inference.runtime.environment import migrated_value
+from yoao_plugin_sdk.inference.runtime.plugin_service import load_plugin_token
 from yoao_protocol_v2.routing import (
     ROUTE_ADMISSION_AUDIENCE, ROUTE_ADMISSION_HEADER, ROUTE_ADMISSION_PROTOCOL,
     ROUTE_CONTROL_PATH, ROUTE_CONTROL_PROTOCOL,
@@ -33,10 +31,9 @@ async def http_client(app):
                 await server_task
                 raise RuntimeError("qualification HTTP server exited before startup")
             await asyncio.sleep(0.01)
-        token_file = migrated_value(os.environ, "YOAO_PLUGIN_TOKEN_FILE", "AAP_PLUGIN_TOKEN_FILE")
-        if not token_file:
+        token = load_plugin_token(bind_host=None)
+        if not token:
             raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is required")
-        token = Path(token_file).read_text().strip()
         async with httpx.AsyncClient(headers={"Authorization": "Bearer " + token}, base_url=f"http://127.0.0.1:{sock.getsockname()[1]}", timeout=600) as client:
             yield client
     finally:

@@ -136,8 +136,6 @@ export interface CatalogTargetArtifactV1 {
 
 export interface CatalogArtifactsManifestV1 {
   schema_version?: 1;
-  plugin_id: string;
-  version: string;
   python_version?: string | null;
   lockfile?: string | null;
   lockfile_sha256?: string | null;
@@ -238,6 +236,7 @@ export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
   capabilities: ThemeCapability[];
   entrypoint?: string[] | null;
   resource?: { memory_mb: number } | null;
+  artifact?: null;
   extension?: Record<string, unknown>;
 }
 

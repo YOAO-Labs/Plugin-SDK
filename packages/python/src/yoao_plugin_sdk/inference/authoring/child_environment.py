@@ -9,8 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-_EXCLUDED_PREFIXES = ("YOAO_PLUGIN_", "AAP_PLUGIN_", "AAP_ROUTE_", "ROUTE_")
-_EXCLUDED_NAMES = frozenset({"ROUTE_CONTROL_TOKEN", "ROUTE_CONTROL_TOKEN_FILE"})
+_EXCLUDED_PREFIXES = ("YOAO_PLUGIN_", "ROUTE_")
 
 
 def isolated_provider_environment(environ: Mapping[str, str]) -> dict[str, str]:
@@ -19,5 +18,5 @@ def isolated_provider_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return {
         key: value
         for key, value in environ.items()
-        if key not in _EXCLUDED_NAMES and not key.startswith(_EXCLUDED_PREFIXES)
+        if not key.startswith(_EXCLUDED_PREFIXES)
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -13,8 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from yoao_lifecycle_contract import validate_managed_lifecycle_evidence
-from yoao_plugin_sdk.inference.runtime.backend_auth import require_external_bearer
-from yoao_plugin_sdk.inference.runtime.environment import migrated_value
+from yoao_plugin_sdk.auth import verify_bearer_token
 from yoao_protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
 from yoao_protocol_v2.lifecycle import (
     GPU_ADMISSION_TOKEN_HEADER,
@@ -27,28 +27,89 @@ from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
 from yoao_protocol_v2.routing_runtime import install_backend_routing_controller
 from yoao_protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
 
+_TOKEN_FILE_ENV = "YOAO_PLUGIN_TOKEN_FILE"
+_HOST_ENV = "YOAO_PLUGIN_HOST"
+_MAX_TOKEN_BYTES = 8192
 
-def _plugin_env(name: str, retired_name: str) -> str | None:
-    return migrated_value(os.environ, name, retired_name)
+
+def _env(name: str, environ: Mapping[str, str] | None = None) -> str | None:
+    source = os.environ if environ is None else environ
+    return source.get(name)
 
 
-def plugin_lifecycle_options() -> dict[str, Any]:
-    """Return native lifecycle options only for an explicitly configured plugin."""
-    if not _plugin_env("YOAO_PLUGIN_TOKEN_FILE", "AAP_PLUGIN_TOKEN_FILE"):
-        return {}
-    registry = _plugin_env("YOAO_PLUGIN_REGISTRY_ID", "AAP_PLUGIN_REGISTRY_ID") or ""
-    device = _plugin_env("YOAO_PLUGIN_DEVICE", "AAP_PLUGIN_DEVICE") or ""
-    resource = (
-        _plugin_env("YOAO_PLUGIN_GPU_RESOURCE_ID", "AAP_PLUGIN_GPU_RESOURCE_ID") or None
+def is_loopback_host(host: str | None) -> bool:
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    if cleaned in {"127.0.0.1", "::1", "localhost"}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def load_plugin_token(
+    *,
+    bind_host: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    source = os.environ if environ is None else environ
+    if _TOKEN_FILE_ENV in source:
+        raw_path = source[_TOKEN_FILE_ENV].strip()
+        if not raw_path:
+            raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is set but empty")
+        path = Path(raw_path)
+        try:
+            if not path.is_file():
+                raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE does not exist or is not a file")
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is unreadable") from exc
+        if len(raw) > _MAX_TOKEN_BYTES:
+            raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE exceeds maximum token size")
+        try:
+            token = raw.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is not valid UTF-8") from exc
+        if not token or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+            raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is empty or invalid")
+        return token
+    effective_host = bind_host if bind_host is not None else source.get(_HOST_ENV)
+    if is_loopback_host(effective_host):
+        return None
+    raise RuntimeError(
+        "YOAO_PLUGIN_TOKEN_FILE is required unless bound exclusively to loopback"
     )
-    gpu_uuid = _plugin_env("YOAO_PLUGIN_GPU_UUID", "AAP_PLUGIN_GPU_UUID") or None
+
+
+def require_plugin_bearer(request: Request, expected_token: str) -> None:
+    supplied = request.headers.getlist("authorization")
+    if len(supplied) != 1 or not verify_bearer_token(supplied[0], expected_token):
+        raise HTTPException(status_code=403, detail="Plugin authentication failed")
+
+
+def plugin_lifecycle_options(
+    *, environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Return native lifecycle options only for an explicitly configured plugin."""
+    registry = _env("YOAO_PLUGIN_REGISTRY_ID", environ) or ""
+    route_registry = _env("ROUTE_REGISTRY_ID", environ) or ""
+    resource = _env("YOAO_PLUGIN_GPU_RESOURCE_ID", environ) or None
+    if not registry and not route_registry and not resource:
+        return {}
+    device = _env("YOAO_PLUGIN_DEVICE", environ) or ""
+    gpu_uuid = _env("YOAO_PLUGIN_GPU_UUID", environ) or None
     if not registry or device not in {"cpu", "cuda:0"}:
         raise RuntimeError("Invalid plugin registry or device configuration")
     if (device == "cpu" and (resource or gpu_uuid)) or (
         device == "cuda:0" and not (resource and gpu_uuid)
     ):
         raise RuntimeError("Plugin device and GPU identity differ")
-    route_registry = _plugin_env("ROUTE_REGISTRY_ID", "AAP_ROUTE_REGISTRY_ID")
     if route_registry != registry:
         raise RuntimeError("Plugin registry and route identity differ")
     return {
@@ -62,23 +123,21 @@ def plugin_lifecycle_options() -> dict[str, Any]:
 def plugin_setup_fields(
     pool_topology: Mapping[str, Mapping[str, int]],
     runtime_versions: Mapping[str, str],
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return plugin-only identity and measured runtime facts for /setup."""
-    options = plugin_lifecycle_options()
+    options = plugin_lifecycle_options(environ=environ)
     if not options:
         return {}
-    plugin_id = _plugin_env("YOAO_PLUGIN_ID", "AAP_PLUGIN_ID") or ""
-    version = _plugin_env("YOAO_PLUGIN_VERSION", "AAP_PLUGIN_VERSION") or ""
+    plugin_id = _env("YOAO_PLUGIN_ID", environ) or ""
+    version = _env("YOAO_PLUGIN_VERSION", environ) or ""
     if not plugin_id or not version:
         raise RuntimeError("Plugin identity is unavailable")
     compatibility = json.loads(
-        _plugin_env(
-            "YOAO_PLUGIN_MANAGED_MODEL_COMPATIBILITY",
-            "AAP_PLUGIN_MANAGED_MODEL_COMPATIBILITY",
-        )
-        or "[]"
+        _env("YOAO_PLUGIN_MANAGED_MODEL_COMPATIBILITY", environ) or "[]"
     )
-    device = _plugin_env("YOAO_PLUGIN_DEVICE", "AAP_PLUGIN_DEVICE") or ""
+    device = _env("YOAO_PLUGIN_DEVICE", environ) or ""
     terminal = (
         {"terminal_drain_endpoint": "/lifecycle/terminal-drain"}
         if device == "cpu"
@@ -88,8 +147,7 @@ def plugin_setup_fields(
         "plugin_identity": {"plugin_id": plugin_id, "version": version},
         "registry_id": options["expected_registry_id"],
         "gpu_resource_id": options["expected_gpu_resource_id"],
-        "physical_gpu_uuid": _plugin_env("YOAO_PLUGIN_GPU_UUID", "AAP_PLUGIN_GPU_UUID")
-        or None,
+        "physical_gpu_uuid": _env("YOAO_PLUGIN_GPU_UUID", environ) or None,
         "managed_model_compatibility": compatibility,
         "pool_topology": dict(pool_topology),
         "runtime_info": {
@@ -107,15 +165,14 @@ def plugin_verified_lifecycle(
     gpu_facts: Mapping[str, Any],
     expected_weights: Sequence[Mapping[str, Any]],
     session_counts: Mapping[str, int],
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Bind approved GPU lifecycle evidence to the measured native deployment."""
-    options = plugin_lifecycle_options()
+    options = plugin_lifecycle_options(environ=environ)
     if not options:
         return False
-    path = _plugin_env("YOAO_PLUGIN_QUALIFICATION_FILE", "AAP_PLUGIN_QUALIFICATION_FILE")
-    digest = _plugin_env(
-        "YOAO_PLUGIN_QUALIFICATION_SHA256", "AAP_PLUGIN_QUALIFICATION_SHA256"
-    )
+    path = _env("YOAO_PLUGIN_QUALIFICATION_FILE", environ)
+    digest = _env("YOAO_PLUGIN_QUALIFICATION_SHA256", environ)
     if bool(path) != bool(digest):
         raise ValueError(
             "Lifecycle report and approved digest must be supplied together"
@@ -143,16 +200,11 @@ def plugin_verified_lifecycle(
     if raw != canonical:
         raise ValueError("Lifecycle report must use canonical JSON")
     report = validate_managed_lifecycle_evidence(report)
-    artifact = _plugin_env("YOAO_PLUGIN_OCI_ARTIFACT", "AAP_PLUGIN_OCI_ARTIFACT") or ""
-    image_id = _plugin_env("YOAO_PLUGIN_IMAGE_ID", "AAP_PLUGIN_IMAGE_ID") or ""
-    asset_digest = (
-        _plugin_env(
-            "YOAO_PLUGIN_ASSET_MANIFEST_SHA256", "AAP_PLUGIN_ASSET_MANIFEST_SHA256"
-        )
-        or ""
-    )
-    plugin_id = _plugin_env("YOAO_PLUGIN_ID", "AAP_PLUGIN_ID") or ""
-    plugin_version = _plugin_env("YOAO_PLUGIN_VERSION", "AAP_PLUGIN_VERSION") or ""
+    artifact = _env("YOAO_PLUGIN_OCI_ARTIFACT", environ) or ""
+    image_id = _env("YOAO_PLUGIN_IMAGE_ID", environ) or ""
+    asset_digest = _env("YOAO_PLUGIN_ASSET_MANIFEST_SHA256", environ) or ""
+    plugin_id = _env("YOAO_PLUGIN_ID", environ) or ""
+    plugin_version = _env("YOAO_PLUGIN_VERSION", environ) or ""
     if (
         not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", artifact)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
@@ -163,7 +215,7 @@ def plugin_verified_lifecycle(
         raise ValueError("Lifecycle report requires a complete installation binding")
     registry = options["expected_registry_id"]
     resource = options["expected_gpu_resource_id"]
-    uuid = _plugin_env("YOAO_PLUGIN_GPU_UUID", "AAP_PLUGIN_GPU_UUID") or ""
+    uuid = _env("YOAO_PLUGIN_GPU_UUID", environ) or ""
     versions = {
         **runtime_versions,
         "plugin_id": plugin_id,
@@ -214,68 +266,75 @@ def plugin_verified_lifecycle(
     return True
 
 
-def install_plugin_service(app: FastAPI, lifecycle_getter: Callable[[], Any]) -> bool:
-    """Install plugin authentication and terminal routes; leave first-party mode alone."""
-    options = plugin_lifecycle_options()
-    if not options:
-        return False
-    token_file = _plugin_env("YOAO_PLUGIN_TOKEN_FILE", "AAP_PLUGIN_TOKEN_FILE")
-    if not token_file:
-        raise RuntimeError("Plugin credential is unavailable or invalid")
-    token = Path(token_file).read_text(encoding="utf-8").strip()
-    if len(token) < 32:
-        raise RuntimeError("Plugin credential is unavailable or invalid")
-    @app.middleware("http")
-    async def authentication(request: Request, call_next):
-        if request.url.path not in {
-            "/health",
-            ROUTE_CONTROL_PATH,
-            ROUTE_STATUS_PATH,
-            SCOPE_RETIREMENT_PATH,
-        }:
-            try:
-                require_external_bearer(request, token)
-            except HTTPException as exc:
-                return JSONResponse(
-                    status_code=exc.status_code, content={"detail": exc.detail}
-                )
-        return await call_next(request)
-
-    install_backend_routing_controller(
-        app, registry_id=options["expected_registry_id"]
+def install_plugin_service(
+    app: FastAPI,
+    lifecycle_getter: Callable[[], Any],
+    *,
+    bind_host: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Install plugin authentication, routing control, and terminal lifecycle routes."""
+    source = os.environ if environ is None else environ
+    token = load_plugin_token(bind_host=bind_host, environ=source)
+    options = plugin_lifecycle_options(environ=source)
+    registry_id = options.get("expected_registry_id")
+    route_token = token if (token is not None and registry_id is not None) else None
+    controller = install_backend_routing_controller(
+        app,
+        registry_id=registry_id,
+        control_token=route_token,
+        environ={},
     )
+    if token is not None:
+        delegated_paths = (
+            {ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH, SCOPE_RETIREMENT_PATH}
+            if controller.management_available
+            else set()
+        )
 
-    def lifecycle():
-        current = lifecycle_getter()
-        if current is None:
-            raise HTTPException(status_code=503, detail="backend not ready")
-        return current
+        @app.middleware("http")
+        async def authentication(request: Request, call_next):
+            if request.url.path != "/health" and request.url.path not in delegated_paths:
+                try:
+                    require_plugin_bearer(request, token)
+                except HTTPException as exc:
+                    return JSONResponse(
+                        status_code=exc.status_code, content={"detail": exc.detail}
+                    )
+            return await call_next(request)
 
-    if options["terminal_cpu_enabled"]:
+    if options:
+        def lifecycle():
+            current = lifecycle_getter()
+            if current is None:
+                raise HTTPException(status_code=503, detail="backend not ready")
+            return current
 
-        @app.post("/lifecycle/terminal-drain")
-        async def terminal_drain(body: TerminalDrainRequest):
-            return await lifecycle().terminal_drain(
-                registry_id=body.registry_id,
-                boot_id=body.boot_id,
-                operation_id=body.operation_id,
-            )
-    else:
+        if options["terminal_cpu_enabled"]:
 
-        @app.post("/lifecycle/terminal-drain-signed")
-        async def terminal_drain_signed(
-            body: GenerationTransitionRequest, request: Request
-        ):
-            try:
-                values = parse_gpu_admission_header_values(
-                    request.headers.getlist(GPU_GENERATION_HEADER),
-                    request.headers.getlist(GPU_ADMISSION_TOKEN_HEADER),
+            @app.post("/lifecycle/terminal-drain")
+            async def terminal_drain(body: TerminalDrainRequest):
+                return await lifecycle().terminal_drain(
+                    registry_id=body.registry_id,
+                    boot_id=body.boot_id,
+                    operation_id=body.operation_id,
                 )
-            except ValueError as exc:
-                raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED) from exc
-            generation, admission_token = values or (None, None)
-            return await lifecycle().terminal_drain_signed(
-                body.generation, generation_header=generation, token=admission_token
-            )
+        else:
+
+            @app.post("/lifecycle/terminal-drain-signed")
+            async def terminal_drain_signed(
+                body: GenerationTransitionRequest, request: Request
+            ):
+                try:
+                    values = parse_gpu_admission_header_values(
+                        request.headers.getlist(GPU_GENERATION_HEADER),
+                        request.headers.getlist(GPU_ADMISSION_TOKEN_HEADER),
+                    )
+                except ValueError as exc:
+                    raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED) from exc
+                generation, admission_token = values or (None, None)
+                return await lifecycle().terminal_drain_signed(
+                    body.generation, generation_header=generation, token=admission_token
+                )
 
     return True

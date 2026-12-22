@@ -80,6 +80,18 @@ OCI_DIGEST_PATTERN = re.compile(
 SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 ENTRYPOINT_HEAD_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "fish"})
+_LEGACY_FLAT_INFERENCE_KEYS = frozenset(
+    {
+        "models",
+        "pools",
+        "compute",
+        "sdk_compatibility",
+        "asset_manifest_sha256",
+        "allowed_asset_sources",
+        "managed_model_compatibility",
+        "execution_mode",
+    }
+)
 _MAX_MANIFEST_BYTES = 65536
 
 _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
@@ -372,8 +384,6 @@ class CatalogArtifactsManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    plugin_id: StrictStr = Field(min_length=1, max_length=128)
-    version: StrictStr = Field(min_length=1, max_length=128)
     python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
     lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
     lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -383,18 +393,6 @@ class CatalogArtifactsManifestV1(BaseModel):
     weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
     target_artifacts: list[CatalogTargetArtifactV1] = Field(min_length=1, max_length=64)
 
-    @field_validator("plugin_id")
-    @classmethod
-    def _validate_plugin_id(cls, value: str) -> str:
-        if not PLUGIN_ID_PATTERN.fullmatch(value):
-            raise ValueError("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
-        return value
-
-    @field_validator("version")
-    @classmethod
-    def _validate_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=128, label="version")
-
     @field_validator("python_version")
     @classmethod
     def _validate_python_version(cls, value: str | None) -> str | None:
@@ -403,6 +401,16 @@ class CatalogArtifactsManifestV1(BaseModel):
             if value is None
             else _validate_printable_text(value, max_length=64, label="python_version")
         )
+
+    @field_validator("artifact")
+    @classmethod
+    def _validate_artifact_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _validate_printable_text(value, max_length=512, label="artifact")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("artifact must not contain whitespace")
+        return cleaned
 
     @field_validator("lockfile")
     @classmethod
@@ -414,8 +422,19 @@ class CatalogArtifactsManifestV1(BaseModel):
     def _validate_entrypoint(cls, value: list[str] | None) -> list[str] | None:
         return None if value is None else validate_entrypoint(value)
 
+    @field_validator("models")
+    @classmethod
+    def _validate_models(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value):
+            raise ValueError("models must contain nonempty canonical strings")
+        if len(value) != len(set(value)):
+            raise ValueError("models must not contain duplicates")
+        return value
+
     @model_validator(mode="after")
     def _validate_matrix(self) -> CatalogArtifactsManifestV1:
+        if self.lockfile_sha256 is not None and self.lockfile is None:
+            raise ValueError("lockfile_sha256 requires lockfile")
         if len({w.path for w in self.weights}) != len(self.weights):
             raise ValueError("weights paths must be unique")
         seen_targets: set[tuple[str, str, str, str, str | None]] = set()
@@ -560,6 +579,20 @@ class FormatAdapterExtensionStdioV1(BaseModel):
 
 class ExtensionManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_flat_manifest(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if _LEGACY_FLAT_INFERENCE_KEYS & set(data):
+                raise ValueError(
+                    "legacy flat inference manifest is unsupported; use layered yoao-extension-manifest/v1 (manifest.json)"
+                )
+            if data.get("manifest_schema") != EXTENSION_MANIFEST_SCHEMA:
+                raise ValueError(
+                    f"manifest_schema must be {EXTENSION_MANIFEST_SCHEMA!r}"
+                )
+        return data
 
     manifest_schema: Literal["yoao-extension-manifest/v1"]
     extension_point: Literal[
@@ -718,7 +751,10 @@ class ExtensionManifestV1(BaseModel):
                 raise ValueError("format_adapter extension.import requires 'import' capability")
             if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
                 raise ValueError("format_adapter extension.export requires 'export' capability")
-        elif self.extension_point != "theme":
+        elif self.extension_point == "theme":
+            if self.artifact is not None:
+                raise ValueError("theme manifest must not carry an OCI artifact")
+        else:
             if not self.entrypoint:
                 raise ValueError(f"{self.extension_point} manifest requires entrypoint")
             if self.resource is None:
@@ -728,8 +764,8 @@ class ExtensionManifestV1(BaseModel):
     def bind_artifact(self, digest_ref: str) -> ExtensionManifestV1:
         if self.artifact is not None:
             raise ValueError("image manifest must not embed artifact before installation")
-        if self.extension_point == "format_adapter":
-            raise ValueError("format_adapter manifest cannot bind an OCI artifact")
+        if self.extension_point in {"format_adapter", "theme"}:
+            raise ValueError(f"{self.extension_point} manifest cannot bind an OCI artifact")
         if (
             self.extension_point == "inference"
             and self.extension.get("execution_mode") in {"direct", "uv_venv"}
@@ -746,7 +782,12 @@ def validate_manifest_dict(payload: dict[str, Any]) -> ExtensionManifestV1:
 
 
 def load_manifest_file(path: str | Path) -> ExtensionManifestV1:
-    raw = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    target = Path(path)
+    if target.name == "yoao-plugin.json":
+        raise ValueError(
+            "legacy yoao-plugin.json is unsupported; use manifest.json with yoao-extension-manifest/v1"
+        )
+    raw = _loads_strict_json(target.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("manifest must be a JSON object")
     return validate_manifest_dict(raw)

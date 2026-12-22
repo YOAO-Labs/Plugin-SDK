@@ -19,7 +19,6 @@ import httpx
 
 from yoao_plugin_sdk._process_group import _ManagedProcessGroup
 from yoao_plugin_sdk.inference._scaffold import init_project
-from yoao_plugin_sdk.inference.runtime.environment import migrated_value
 
 from .child_environment import isolated_provider_environment
 
@@ -179,10 +178,7 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 from .check import check_http
 
-                plugin_token = (
-                    migrated_value(os.environ, "YOAO_PLUGIN_TOKEN", "AAP_PLUGIN_TOKEN")
-                    or ""
-                )
+                plugin_token = os.environ.get("YOAO_PLUGIN_TOKEN") or ""
                 report = check_http(args.url, plugin_token, args.fixtures)
                 if args.report:
                     args.report.write_text(

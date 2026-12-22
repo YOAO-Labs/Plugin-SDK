@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   EXTENSION_MANIFEST_SCHEMA,
@@ -855,8 +857,6 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
 
   const catalog = validateCatalogArtifacts({
     schema_version: 1,
-    plugin_id: "rapidocr",
-    version: "0.1.0",
     python_version: ">=3.10",
     lockfile: "uv.lock",
     lockfile_sha256: DIGEST_A,
@@ -890,6 +890,45 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   });
   assert.equal(catalog.target_artifacts.length, 2);
 
+  for (const forbidden of [
+    { plugin_id: "rapidocr" },
+    { version: "0.1.0" },
+    { protocol_version: INFERENCE_PROTOCOL_VERSION },
+  ]) {
+    assert.throws(
+      () => validateCatalogArtifacts({ ...catalog, ...forbidden }),
+      /unexpected key/,
+    );
+  }
+
+  assert.throws(
+    () =>
+      validateManifest({
+        plugin_id: "legacy.flat",
+        version: "1.0.0",
+        publisher: "Test",
+        license: "MIT",
+        capabilities: ["inference"],
+        models: [],
+        pools: { models: { cap: 1 } },
+      }),
+    /legacy flat inference manifest/,
+  );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        extension_point: "theme",
+        plugin_id: "missing.schema",
+        version: "1.0.0",
+        publisher: "Test",
+        license: "MIT",
+        protocol_version: "yoao-theme/v1",
+        capabilities: ["dark"],
+      }),
+    /manifest_schema must be/,
+  );
+
   for (const restrictedLic of ["unverified", " proprietary ", " restricted "]) {
     assert.throws(
       () =>
@@ -912,4 +951,26 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   const ep = ["yoao-trainer-ultralytics"];
   assert.equal(trainerEntrypointDigest(ep), canonicalJsonDigest({ entrypoint: ep }));
   assert.throws(() => trainerEntrypointDigest([]), /non-empty array/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yoao-js-cli-"));
+  try {
+    const cliPath = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const legacyPath = path.join(tmpDir, "yoao-plugin.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(uvManifest), "utf8");
+    fs.writeFileSync(legacyPath, JSON.stringify(uvManifest), "utf8");
+
+    const ok = spawnSync(process.execPath, [cliPath, "validate", manifestPath], {
+      encoding: "utf8",
+    });
+    assert.equal(ok.status, 0);
+
+    const rejected = spawnSync(process.execPath, [cliPath, "validate", legacyPath], {
+      encoding: "utf8",
+    });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /yoao-plugin\.json/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

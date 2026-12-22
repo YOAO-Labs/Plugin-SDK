@@ -111,8 +111,6 @@ const CATALOG_TARGET_KEYS = new Set([
 ]);
 const CATALOG_ARTIFACTS_KEYS = new Set([
   "schema_version",
-  "plugin_id",
-  "version",
   "python_version",
   "lockfile",
   "lockfile_sha256",
@@ -121,6 +119,16 @@ const CATALOG_ARTIFACTS_KEYS = new Set([
   "models",
   "weights",
   "target_artifacts",
+]);
+const LEGACY_FLAT_INFERENCE_KEYS = new Set([
+  "models",
+  "pools",
+  "compute",
+  "sdk_compatibility",
+  "asset_manifest_sha256",
+  "allowed_asset_sources",
+  "managed_model_compatibility",
+  "execution_mode",
 ]);
 const MODEL_KEYS = new Set([
   "id",
@@ -550,14 +558,6 @@ export function validateCatalogArtifacts(payload) {
   if (payload.schema_version !== undefined && payload.schema_version !== 1) {
     throw new Error("catalog artifacts schema_version must be 1");
   }
-  if (
-    typeof payload.plugin_id !== "string" ||
-    payload.plugin_id.length > 128 ||
-    !PLUGIN_ID_RE.test(payload.plugin_id)
-  ) {
-    throw new Error("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$ (1..128)");
-  }
-  validatePrintableText(payload.version, 128, "version");
   if (payload.python_version !== undefined && payload.python_version !== null) {
     validatePrintableText(payload.python_version, 64, "python_version");
   }
@@ -568,15 +568,24 @@ export function validateCatalogArtifacts(payload) {
     if (typeof payload.lockfile_sha256 !== "string" || !SHA256_HEX_RE.test(payload.lockfile_sha256)) {
       throw new Error("lockfile_sha256 must be a 64-char lowercase hex sha256");
     }
+    if (!payload.lockfile) {
+      throw new Error("lockfile_sha256 requires lockfile");
+    }
   }
   if (payload.artifact !== undefined && payload.artifact !== null) {
     validatePrintableText(payload.artifact, 512, "artifact");
+    if (/\s/.test(payload.artifact)) {
+      throw new Error("artifact must not contain whitespace");
+    }
   }
   if (payload.entrypoint !== undefined && payload.entrypoint !== null) {
     validateEntrypoint(payload.entrypoint, "catalog artifacts");
   }
   if (payload.models !== undefined) {
     validateCanonicalUniqueStrings(payload.models, "models");
+    if (payload.models.length > 128) {
+      throw new Error("models must contain at most 128 entries");
+    }
   }
   if (payload.weights !== undefined) {
     if (!Array.isArray(payload.weights)) {
@@ -1004,10 +1013,17 @@ function validateFormatAdapterExtension(ext, manifest, seenCaps) {
 
 export function validateManifest(manifest) {
   assertPlainObject(manifest, "manifest");
-  assertAllowedKeys(manifest, TOP_LEVEL_MANIFEST_KEYS, "manifest");
+  for (const key of Object.keys(manifest)) {
+    if (LEGACY_FLAT_INFERENCE_KEYS.has(key)) {
+      throw new Error(
+        `legacy flat inference manifest is unsupported; use layered ${EXTENSION_MANIFEST_SCHEMA} (manifest.json)`,
+      );
+    }
+  }
   if (manifest.manifest_schema !== EXTENSION_MANIFEST_SCHEMA) {
     throw new Error(`manifest_schema must be ${EXTENSION_MANIFEST_SCHEMA}`);
   }
+  assertAllowedKeys(manifest, TOP_LEVEL_MANIFEST_KEYS, "manifest");
   const point = manifest.extension_point;
   if (!Object.prototype.hasOwnProperty.call(PROTOCOLS_BY_POINT, point)) {
     throw new Error(`unsupported extension_point: ${String(point)}`);
@@ -1081,6 +1097,9 @@ export function validateManifest(manifest) {
     }
     validateFormatAdapterExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "theme") {
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("theme manifest must not carry an OCI artifact");
+    }
     if (manifest.entrypoint !== undefined && manifest.entrypoint !== null) {
       validateEntrypoint(manifest.entrypoint, "theme");
     }

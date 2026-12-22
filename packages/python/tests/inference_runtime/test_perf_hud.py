@@ -120,9 +120,18 @@ def test_perf_hud_samples_gpu_name_uuid_and_optional_psutil() -> None:
     nvml = _FakeNvml(require_bytes_uuid=True)
     selector = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     collector = NvmlPerfHudCollector(
-        environ={"AAP_PLUGIN_GPU_UUID": selector},
+        environ={"YOAO_PLUGIN_GPU_UUID": selector},
         nvml_module=nvml,
         psutil_module=_FakePsutil(),
+    )
+    assert collector.target_gpu_uuid == selector
+    assert (
+        NvmlPerfHudCollector(
+            environ={"AAP_PLUGIN_GPU_UUID": selector},
+            nvml_module=nvml,
+            include_system=False,
+        ).target_gpu_uuid
+        is None
     )
     assert collector.state is CollectorState.UNINITIALIZED
 

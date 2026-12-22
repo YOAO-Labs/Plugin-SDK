@@ -1216,11 +1216,8 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
     )
     assert theme.icon == "icon.svg"
 
-    # CatalogArtifactsManifestV1 valid & negative checks
     catalog_doc = {
         "schema_version": 1,
-        "plugin_id": "rapidocr",
-        "version": "0.1.0",
         "python_version": ">=3.10",
         "lockfile": "uv.lock",
         "lockfile_sha256": DIGEST_A,
@@ -1259,6 +1256,43 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
     assert isinstance(loaded, CatalogArtifactsManifestV1)
     assert isinstance(loaded.target_artifacts[0], CatalogTargetArtifactV1)
     assert isinstance(loaded.weights[0], CatalogWeightAssetV1)
+
+    for forbidden_identity in (
+        {"plugin_id": "rapidocr"},
+        {"version": "0.1.0"},
+        {"protocol_version": "yoao-inference/v2"},
+    ):
+        with pytest.raises(ValidationError):
+            validate_catalog_artifacts_dict({**catalog_doc, **forbidden_identity})
+
+    with pytest.raises(ValidationError, match="flat"):
+        ExtensionManifestV1.model_validate(
+            {
+                "plugin_id": "legacy.flat",
+                "version": "1.0.0",
+                "publisher": "Test",
+                "license": "MIT",
+                "capabilities": ["inference"],
+                "models": [],
+                "pools": {"models": {"cap": 1}},
+            }
+        )
+    with pytest.raises(ValidationError, match="manifest_schema"):
+        ExtensionManifestV1.model_validate(
+            {
+                "extension_point": "theme",
+                "plugin_id": "missing.schema",
+                "version": "1.0.0",
+                "publisher": "Test",
+                "license": "MIT",
+                "protocol_version": "yoao-theme/v1",
+                "capabilities": ["dark"],
+            }
+        )
+    legacy_path = tmp_path / "yoao-plugin.json"
+    legacy_path.write_text(json.dumps(uv_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        load_manifest_file(legacy_path)
 
     with pytest.raises(ValidationError, match="redistributable=False"):
         validate_catalog_artifacts_dict(

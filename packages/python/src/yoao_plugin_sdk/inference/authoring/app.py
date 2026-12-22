@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
@@ -13,7 +14,10 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from yoao_plugin_sdk.inference.runtime.backend_auth import require_external_bearer
+from yoao_plugin_sdk.inference.runtime.plugin_service import (
+    load_plugin_token,
+    require_plugin_bearer,
+)
 from yoao_plugin_sdk.inference.runtime.gpu_lifecycle import ManagedGpuLifecycle
 from yoao_plugin_sdk.inference.runtime.managed_pool import (
     BuildArtifact,
@@ -194,25 +198,31 @@ def create_detection_app(
 
     app = FastAPI(title="YOAO detection plugin", lifespan=lifespan)
 
+    route_token = (
+        load_plugin_token() if "YOAO_PLUGIN_TOKEN_FILE" in os.environ else None
+    )
+    controller = install_backend_routing_controller(
+        app,
+        registry_id=config.expected_registry_id,
+        control_token=route_token,
+        environ={},
+    )
+    delegated_paths = (
+        {ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH, SCOPE_RETIREMENT_PATH}
+        if controller.management_available
+        else set()
+    )
+
     @app.middleware("http")
     async def authentication(request: Request, call_next):
-        if request.url.path not in {
-            "/health",
-            ROUTE_CONTROL_PATH,
-            ROUTE_STATUS_PATH,
-            SCOPE_RETIREMENT_PATH,
-        }:
+        if request.url.path != "/health" and request.url.path not in delegated_paths:
             try:
-                require_external_bearer(request, config.token)
+                require_plugin_bearer(request, config.token)
             except HTTPException as exc:
                 return JSONResponse(
                     status_code=exc.status_code, content={"detail": exc.detail}
                 )
         return await call_next(request)
-
-    controller = install_backend_routing_controller(
-        app, registry_id=config.expected_registry_id
-    )
 
     def track(operation, future):
         operation.track_future(future)
