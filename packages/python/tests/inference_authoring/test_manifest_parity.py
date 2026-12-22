@@ -71,6 +71,7 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
         "target_artifacts",
         "weights",
     }
+    _PLATFORM_UV_OPTIONAL_FIELDS = {"weight_plan"}
     for sdk_model, platform_model in pairs:
         sdk_schema = _deref_schema(sdk_model.model_json_schema())
         platform_schema = _deref_schema(platform_model.model_json_schema())
@@ -78,7 +79,11 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
             extra_props = set(sdk_schema["properties"]) - set(platform_schema["properties"])
             assert extra_props <= _UV_FORWARD_OPTIONAL_FIELDS
             assert not (extra_props & set(sdk_schema.get("required", ())))
+            platform_extra = set(platform_schema["properties"]) - set(sdk_schema["properties"])
+            assert platform_extra <= _PLATFORM_UV_OPTIONAL_FIELDS
+            assert not (platform_extra & set(platform_schema.get("required", ())))
             strip_uv = "uv_venv" not in platform_plugin.INFERENCE_EXECUTION_MODES
+            shared_keys = set(sdk_schema["properties"]) & set(platform_schema["properties"])
             sdk_schema = {
                 **sdk_schema,
                 "properties": {
@@ -94,7 +99,15 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
                         else prop
                     )
                     for key, prop in sdk_schema["properties"].items()
-                    if key in platform_schema["properties"]
+                    if key in shared_keys
+                },
+            }
+            platform_schema = {
+                **platform_schema,
+                "properties": {
+                    key: prop
+                    for key, prop in platform_schema["properties"].items()
+                    if key in shared_keys
                 },
             }
         assert sdk_schema == platform_schema, (
