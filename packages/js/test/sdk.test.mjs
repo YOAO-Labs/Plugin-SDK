@@ -161,6 +161,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
     },
   });
   assert.equal(inferenceContainer.extension_point, "inference");
+  const missingMode = structuredClone(inferenceContainer);
+  delete missingMode.extension.execution_mode;
+  assert.throws(() => validateManifest(missingMode), /execution_mode/);
 
   const inferenceDirect = validateManifest({
     manifest_schema: EXTENSION_MANIFEST_SCHEMA,
@@ -845,6 +848,18 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
     },
   });
   assert.equal(uvManifest.extension.execution_mode, "uv_venv");
+  const asset = { path: "models/ocr.bin", size_bytes: 1, sha256: DIGEST_A };
+  const plan = {
+    weights: [{ ...asset, id: "ocr", license: "Apache-2.0", auth_scope: "public",
+      redistributable: true, source_url: "https://example.com/ocr.bin" }],
+    selections: [{ model_id: "ocr-e2e", variants: {}, asset_free: false, assets: [asset] }],
+  };
+  const portable = structuredClone(uvManifest);
+  portable.extension.weight_plan = plan;
+  portable.extension.asset_manifest_sha256 = canonicalJsonDigest(plan);
+  assert.equal(validateManifest(portable).extension.weight_plan.weights[0].path, asset.path);
+  asset.sha256 = DIGEST_B;
+  assert.throws(() => validateManifest(portable), /pinned weight/);
 
   assert.throws(
     () =>

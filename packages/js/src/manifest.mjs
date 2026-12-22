@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION = "2.0";
@@ -82,6 +84,7 @@ const INFERENCE_EXTENSION_KEYS = new Set([
   "lockfile_sha256",
   "target_artifacts",
   "weights",
+  "weight_plan",
 ]);
 const CATALOG_WEIGHT_KEYS = new Set([
   "id",
@@ -626,11 +629,68 @@ export function validateCatalogArtifacts(payload) {
   return payload;
 }
 
+function validateWeightPlan(ext, modelIds) {
+  const plan = ext.weight_plan;
+  assertPlainObject(plan, "weight_plan");
+  assertAllowedKeys(plan, new Set(["weights", "selections"]), "weight_plan");
+  if (ext.execution_mode !== "uv_venv" || ext.weights !== undefined ||
+      !Array.isArray(plan.weights) || !plan.weights.length || plan.weights.length > 512 ||
+      !Array.isArray(plan.selections) || !plan.selections.length || plan.selections.length > 1024) {
+    throw new Error("invalid uv weight_plan");
+  }
+  const weights = new Map();
+  const ids = new Set();
+  for (const item of plan.weights) {
+    validateCatalogWeight(item, "weight_plan.weights");
+    if (!item.path.startsWith("models/") || !item.sha256 || !item.source_url ||
+        !item.auth_scope || !item.license || typeof item.redistributable !== "boolean" ||
+        !Number.isSafeInteger(item.size_bytes) || item.size_bytes <= 0 ||
+        weights.has(item.path) || ids.has(item.id)) {
+      throw new Error("weight_plan requires unique, pinned model assets");
+    }
+    weights.set(item.path, item);
+    ids.add(item.id);
+  }
+  const referenced = new Set();
+  const selected = new Set();
+  const selections = new Set();
+  for (const selection of plan.selections) {
+    assertPlainObject(selection, "weight_plan selection");
+    assertAllowedKeys(selection, new Set(["model_id", "variants", "asset_free", "assets"]), "weight_plan selection");
+    assertPlainObject(selection.variants, "weight_plan variants");
+    const key = serializeCanonicalJson([selection.model_id, selection.variants], "weight_plan");
+    if (!modelIds.has(selection.model_id) || selections.has(key) ||
+        Object.entries(selection.variants).flat().some(v => typeof v !== "string" || !v || v !== v.trim()) ||
+        selection.asset_free !== false || !Array.isArray(selection.assets) || !selection.assets.length) {
+      throw new Error("invalid weight_plan model selection");
+    }
+    selections.add(key);
+    selected.add(selection.model_id);
+    const paths = new Set();
+    for (const asset of selection.assets) {
+      assertPlainObject(asset, "weight_plan asset");
+      assertAllowedKeys(asset, new Set(["path", "size_bytes", "sha256"]), "weight_plan asset");
+      const weight = weights.get(asset.path);
+      if (!weight || paths.has(asset.path) || asset.sha256 !== weight.sha256 || asset.size_bytes !== weight.size_bytes) {
+        throw new Error("weight_plan selection does not match pinned weight");
+      }
+      paths.add(asset.path);
+      referenced.add(asset.path);
+    }
+  }
+  const canonical = serializeCanonicalJson(plan, "weight_plan").replace(/[^\x20-\x7e]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  if (selected.size !== modelIds.size || referenced.size !== weights.size ||
+      createHash("sha256").update(canonical).digest("hex") !== ext.asset_manifest_sha256) {
+    throw new Error("weight_plan does not match declared models, assets, or digest");
+  }
+}
+
 function validateInferenceExtension(ext, manifest, seenCaps) {
   assertPlainObject(ext, "inference extension");
   assertAllowedKeys(ext, INFERENCE_EXTENSION_KEYS, "inference extension");
 
-  const executionMode = ext.execution_mode === undefined ? "container" : ext.execution_mode;
+  const executionMode = ext.execution_mode;
   if (!INFERENCE_EXECUTION_MODES.includes(executionMode)) {
     throw new Error(`unsupported inference execution_mode: ${String(executionMode)}`);
   }
@@ -777,6 +837,10 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     for (const weight of ext.weights) {
       validateCatalogWeight(weight, "extension.weights");
     }
+  }
+
+  if (ext.weight_plan !== undefined) {
+    validateWeightPlan(ext, modelIds);
   }
 
   if (executionMode === "container") {

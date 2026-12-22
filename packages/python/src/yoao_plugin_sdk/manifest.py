@@ -467,7 +467,7 @@ class CatalogArtifactsManifestV1(BaseModel):
 class InferenceExtensionV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    execution_mode: Literal["container", "direct", "uv_venv"] = "container"
+    execution_mode: Literal["container", "direct", "uv_venv"]
     models: list[InferenceModelCapabilityV1] = Field(min_length=1, max_length=128)
     pools: dict[str, InferencePoolTopologyV1] = Field(min_length=1, max_length=128)
     compute: InferenceComputeV1
@@ -693,7 +693,26 @@ class ExtensionManifestV1(BaseModel):
         if self.extension_point == "inference":
             if "inference" not in self.capabilities:
                 raise ValueError("inference manifest must include 'inference' capability")
-            parsed_ext = InferenceExtensionV1.model_validate(self.extension)
+            if "weight_plan" in self.extension:
+                from yoao_inference_contract.plugin_assets import PluginWeightPlan
+
+                extension = dict(self.extension)
+                plan = PluginWeightPlan.model_validate(extension.pop("weight_plan"))
+                parsed_ext = InferenceExtensionV1.model_validate(extension)
+                descriptor = plan.descriptor(self.plugin_id, self.version)
+                if (
+                    parsed_ext.execution_mode != "uv_venv"
+                    or parsed_ext.asset_manifest_sha256 != descriptor.asset_manifest_sha256
+                ):
+                    raise ValueError("weight plan requires a matching uv asset manifest digest")
+                if "weights" in extension:
+                    raise ValueError("weight_plan and weights cannot both be declared")
+                if {selection.model_id for selection in descriptor.selections} != {
+                    model.id for model in parsed_ext.models
+                }:
+                    raise ValueError("weight plan does not cover the declared models")
+            else:
+                parsed_ext = InferenceExtensionV1.model_validate(self.extension)
             if ("managed_models" in self.capabilities) != bool(
                 parsed_ext.managed_model_compatibility
             ):

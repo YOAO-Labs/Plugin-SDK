@@ -147,7 +147,7 @@ export interface CatalogArtifactsManifestV1 {
 }
 
 export interface InferenceExtensionV1 {
-  execution_mode?: InferenceExecutionMode;
+  execution_mode: InferenceExecutionMode;
   models: InferenceModelCapabilityV1[];
   pools: Record<string, InferencePoolTopologyV1>;
   compute: InferenceComputeV1;
@@ -160,6 +160,22 @@ export interface InferenceExtensionV1 {
   lockfile_sha256?: string | null;
   target_artifacts?: CatalogTargetArtifactV1[];
   weights?: CatalogWeightAssetV1[];
+  weight_plan?: {
+    weights: Array<CatalogWeightAssetV1 & {
+      sha256: string;
+      size_bytes: number;
+      license: string;
+      auth_scope: string;
+      redistributable: boolean;
+      source_url: string;
+    }>;
+    selections: Array<{
+      model_id: string;
+      variants: Record<string, string>;
+      asset_free: false;
+      assets: Array<{ path: string; size_bytes: number; sha256: string }>;
+    }>;
+  };
 }
 
 export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";

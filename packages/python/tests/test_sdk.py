@@ -273,6 +273,7 @@ def test_auth_and_protocol_models(tmp_path: Path) -> None:
 
 def test_inference_extension_manifest_container_and_direct_modes(tmp_path: Path) -> None:
     base_extension = {
+        "execution_mode": "container",
         "models": [
             {
                 "id": "seg",
@@ -313,6 +314,10 @@ def test_inference_extension_manifest_container_and_direct_modes(tmp_path: Path)
         "resource": {"memory_mb": 2048},
         "extension": base_extension,
     }
+    missing_mode = dict(base_extension)
+    del missing_mode["execution_mode"]
+    with pytest.raises(ValidationError, match="execution_mode"):
+        ExtensionManifestV1.model_validate({**container_doc, "extension": missing_mode})
     parsed_container = ExtensionManifestV1.model_validate(container_doc)
     bound = parsed_container.bind_artifact(f"ghcr.io/yoao/yolo@sha256:{DIGEST_B}")
     assert bound.artifact == f"ghcr.io/yoao/yolo@sha256:{DIGEST_B}"
