@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from PIL import ImageChops
@@ -83,15 +82,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CPU color-region detection demo")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
-    serve.add_argument("--token-file", type=Path, required=True)
     serve.add_argument("--device", choices=["cpu"], default="cpu")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    token = args.token_file.read_text(encoding="utf-8").strip()
-    config = DetectionConfig(token=token, device=args.device, catalog={"colors": {}},
+    config = DetectionConfig(device=args.device, catalog={"colors": {}},
                              default_model="colors", series="color-region")
-    uvicorn.run(create_detection_app(Provider(), config), host=args.host, port=args.port)
+    app = create_detection_app(Provider(), config, bind_host=args.host)
+    uvicorn.run(app, host=args.host, port=args.port)
 ''',
         encoding="utf-8",
     )

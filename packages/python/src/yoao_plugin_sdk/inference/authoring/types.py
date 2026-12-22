@@ -71,7 +71,6 @@ class DetectionProvider(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class DetectionConfig:
-    token: str
     device: str
     catalog: Mapping[str, Mapping[str, Any]]
     default_model: str
@@ -95,8 +94,6 @@ class DetectionConfig:
     pool_capacity: int = 1
 
     def __post_init__(self) -> None:
-        if len(self.token) < 32:
-            raise ValueError("token must contain at least 32 characters")
         if self.device != "cpu" and not (
             self.device.startswith("cuda:") and self.device[5:].isdigit()
         ):

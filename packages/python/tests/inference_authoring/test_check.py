@@ -126,9 +126,11 @@ def test_qualification_runs_selected_script_for_probe_and_server(tmp_path, monke
         ["/env/bin/custom-plugin", "probe"], ["/env/bin/custom-plugin", "qualification-server"]]
     assert "--device" in commands[1] and "--gpu-uuid" in commands[1]
     assert len(environments) == 2
+    assert "YOAO_PLUGIN_TOKEN_FILE" not in environments[0]
+    assert environments[1]["YOAO_PLUGIN_TOKEN_FILE"] != "/private/yoao-plugin-token"
+    assert "--token-file" not in commands[1]
     for environment in environments:
         assert "ROUTE_REGISTRY_ID" not in environment
-        assert "YOAO_PLUGIN_TOKEN_FILE" not in environment
         assert environment["QUALIFICATION_SENTINEL"] == "kept"
     assert not report["platform_managed_qualified"]
 

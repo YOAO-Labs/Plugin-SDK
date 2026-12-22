@@ -24,7 +24,7 @@ from yoao_protocol_v2.lifecycle import (
     parse_gpu_admission_header_values,
 )
 from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
-from yoao_protocol_v2.routing_runtime import install_backend_routing_controller
+from yoao_protocol_v2.routing_runtime import BackendRoutingController, install_backend_routing_controller
 from yoao_protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
 
 _TOKEN_FILE_ENV = "YOAO_PLUGIN_TOKEN_FILE"
@@ -79,11 +79,15 @@ def load_plugin_token(
         if not token or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
             raise RuntimeError("YOAO_PLUGIN_TOKEN_FILE is empty or invalid")
         return token
-    effective_host = bind_host if bind_host is not None else source.get(_HOST_ENV)
-    if is_loopback_host(effective_host):
+    if (
+        source.get("YOAO_PLUGIN_EXECUTION_MODE") == "uv_venv"
+        and (source.get("YOAO_PLUGIN_INSTALLATION_ID") or "").strip()
+        and is_loopback_host(source.get(_HOST_ENV))
+        and (bind_host is None or is_loopback_host(bind_host))
+    ):
         return None
     raise RuntimeError(
-        "YOAO_PLUGIN_TOKEN_FILE is required unless bound exclusively to loopback"
+        "YOAO_PLUGIN_TOKEN_FILE is required outside supervised loopback execution"
     )
 
 
@@ -266,23 +270,21 @@ def plugin_verified_lifecycle(
     return True
 
 
-def install_plugin_service(
+def install_plugin_boundary(
     app: FastAPI,
-    lifecycle_getter: Callable[[], Any],
+    registry_id: str | None,
     *,
     bind_host: str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Install plugin authentication, routing control, and terminal lifecycle routes."""
-    source = os.environ if environ is None else environ
-    token = load_plugin_token(bind_host=bind_host, environ=source)
-    options = plugin_lifecycle_options(environ=source)
-    registry_id = options.get("expected_registry_id")
-    route_token = token if (token is not None and registry_id is not None) else None
+) -> BackendRoutingController:
+    token = load_plugin_token(bind_host=bind_host, environ=environ)
+    route_registry = _env("ROUTE_REGISTRY_ID", environ)
+    if route_registry is not None and route_registry != registry_id:
+        raise RuntimeError("Plugin registry and route identity differ")
     controller = install_backend_routing_controller(
         app,
         registry_id=registry_id,
-        control_token=route_token,
+        control_token=token if route_registry else None,
         environ={},
     )
     if token is not None:
@@ -302,6 +304,22 @@ def install_plugin_service(
                         status_code=exc.status_code, content={"detail": exc.detail}
                     )
             return await call_next(request)
+
+    return controller
+
+
+def install_plugin_service(
+    app: FastAPI,
+    lifecycle_getter: Callable[[], Any],
+    *,
+    bind_host: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Install plugin authentication, routing control, and terminal lifecycle routes."""
+    options = plugin_lifecycle_options(environ=environ)
+    install_plugin_boundary(
+        app, options.get("expected_registry_id"), bind_host=bind_host, environ=environ
+    )
 
     if options:
         def lifecycle():

@@ -22,6 +22,8 @@ from yoao_plugin_sdk.inference.runtime.plugin_service import (
 _CLEAN_ENV_KEYS = (
     "YOAO_PLUGIN_TOKEN_FILE",
     "YOAO_PLUGIN_HOST",
+    "YOAO_PLUGIN_EXECUTION_MODE",
+    "YOAO_PLUGIN_INSTALLATION_ID",
     "YOAO_PLUGIN_DEVICE",
     "YOAO_PLUGIN_REGISTRY_ID",
     "YOAO_PLUGIN_GPU_RESOURCE_ID",
@@ -80,12 +82,16 @@ def test_loopback_only_plugin_without_token_file_allows_requests(
     _clear_plugin_env(monkeypatch)
     registry = str(uuid4())
     monkeypatch.setenv("YOAO_PLUGIN_HOST", host)
+    monkeypatch.setenv("YOAO_PLUGIN_EXECUTION_MODE", "uv_venv")
+    monkeypatch.setenv("YOAO_PLUGIN_INSTALLATION_ID", str(uuid4()))
     monkeypatch.setenv("YOAO_PLUGIN_DEVICE", "cpu")
     monkeypatch.setenv("YOAO_PLUGIN_REGISTRY_ID", registry)
     monkeypatch.setenv("ROUTE_REGISTRY_ID", registry)
 
     assert is_loopback_host(host) is True
     assert load_plugin_token() is None
+    with pytest.raises(RuntimeError):
+        install_plugin_service(_sample_app(), lambda: None, bind_host="0.0.0.0")
 
     app = _sample_app()
     assert install_plugin_service(app, lambda: None) is True
@@ -115,6 +121,8 @@ def test_explicit_token_file_missing_empty_or_invalid_fails_closed_even_on_loopb
 ) -> None:
     _clear_plugin_env(monkeypatch)
     monkeypatch.setenv("YOAO_PLUGIN_HOST", "127.0.0.1")
+    monkeypatch.setenv("YOAO_PLUGIN_EXECUTION_MODE", "uv_venv")
+    monkeypatch.setenv("YOAO_PLUGIN_INSTALLATION_ID", str(uuid4()))
 
     monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", "")
     with pytest.raises(RuntimeError, match="YOAO_PLUGIN_TOKEN_FILE"):
@@ -294,7 +302,11 @@ def test_legacy_auth_env_vars_are_not_honored(
         install_plugin_service(_sample_app(), lambda: None)
 
     monkeypatch.setenv("YOAO_PLUGIN_HOST", "127.0.0.1")
-    assert load_plugin_token() is None
+    with pytest.raises(RuntimeError):
+        load_plugin_token()
+    monkeypatch.setenv("YOAO_PLUGIN_EXECUTION_MODE", "uv_venv")
+    with pytest.raises(RuntimeError):
+        load_plugin_token()
 
     real_token = "real-secret-" + "r" * 40
     real_file = tmp_path / "real-token"

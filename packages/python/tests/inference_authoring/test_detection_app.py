@@ -53,7 +53,7 @@ def test_detection_protocol_and_cleanup():
     app = create_detection_app(
         provider,
         DetectionConfig(
-            token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"
+             device="cpu", catalog={"t": {}}, default_model="t"
         ),
     )
     with TestClient(app) as client:
@@ -93,7 +93,6 @@ def test_reported_pool_topology_uses_configured_capacity():
     app = create_detection_app(
         Provider(),
         DetectionConfig(
-            token=TOKEN,
             device="cpu",
             catalog={"t": {}},
             default_model="t",
@@ -109,7 +108,7 @@ def test_class_filter_applies_to_emitted_detections():
     app = create_detection_app(
         Provider(),
         DetectionConfig(
-            token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"
+             device="cpu", catalog={"t": {}}, default_model="t"
         ),
     )
     with TestClient(app, headers={"Authorization": "Bearer " + TOKEN}) as client:
@@ -171,12 +170,11 @@ def test_detection_config_discriminates_deployment_modes_and_blocks_deadlocks():
     )
 
     cpu_cfg = DetectionConfig(
-        token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"
+         device="cpu", catalog={"t": {}}, default_model="t"
     )
     assert isinstance(cpu_cfg.deployment_mode, CpuStandaloneMode)
 
     dev_gpu_cfg = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -187,7 +185,6 @@ def test_detection_config_discriminates_deployment_modes_and_blocks_deadlocks():
 
     key = Ed25519PrivateKey.generate()
     managed_gpu_cfg = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -201,7 +198,6 @@ def test_detection_config_discriminates_deployment_modes_and_blocks_deadlocks():
     # Deadlocked CUDA config: neither keyring nor allow_legacy_workloads.
     with pytest.raises(ValueError, match="allow_legacy_workloads"):
         DetectionConfig(
-            token=TOKEN,
             device="cuda:0",
             physical_gpu_uuid="GPU-123",
             catalog={"t": {}},
@@ -213,7 +209,6 @@ def test_detection_config_discriminates_deployment_modes_and_blocks_deadlocks():
     # CPU cannot bind GPU resource ID or admission keyring.
     with pytest.raises(ValueError, match="GPU resource"):
         DetectionConfig(
-            token=TOKEN,
             device="cpu",
             catalog={"t": {}},
             default_model="t",
@@ -221,7 +216,6 @@ def test_detection_config_discriminates_deployment_modes_and_blocks_deadlocks():
         )
     with pytest.raises(ValueError, match="CPU deployment"):
         DetectionConfig(
-            token=TOKEN,
             device="cpu",
             catalog={"t": {}},
             default_model="t",
@@ -248,7 +242,6 @@ def test_malformed_body_returns_422_without_consuming_jti():
     registry, resource = str(uuid4()), "local/GPU-123"
     key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -325,7 +318,7 @@ def test_batch_predict_borrows_model_once_without_jitter():
     app = create_detection_app(
         Provider(),
         DetectionConfig(
-            token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"
+             device="cpu", catalog={"t": {}}, default_model="t"
         ),
     )
     with TestClient(app, headers={"Authorization": "Bearer " + TOKEN}) as client:
@@ -358,7 +351,7 @@ def test_pool_busy_and_build_timeout_map_to_503_and_504(monkeypatch):
     )
 
     cfg = DetectionConfig(
-        token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"
+         device="cpu", catalog={"t": {}}, default_model="t"
     )
 
     async def _busy(_self, _key):

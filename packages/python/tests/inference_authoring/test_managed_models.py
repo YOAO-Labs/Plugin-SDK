@@ -38,7 +38,7 @@ class Provider:
 
 
 def test_managed_reference_is_pinned_and_returned():
-    config = DetectionConfig(token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t",
+    config = DetectionConfig( device="cpu", catalog={"t": {}}, default_model="t",
                              managed_store=Store(), runtime_receipt=lambda receipt: {**receipt, "inference_runtime": RUNTIME},
                              install_request_model=Install,
                              managed_model_compatibility=[{"framework": "libreyolo", "format": "native", "runtime_device": "cpu"}])
@@ -70,7 +70,6 @@ def test_bad_managed_reference_in_preflight_returns_409_without_poisoning_pool()
             return Model()
 
     config = DetectionConfig(
-        token=TOKEN,
         device="cpu",
         catalog={"t": {}},
         default_model="t",
@@ -124,7 +123,6 @@ async def test_managed_model_install_is_fenced_after_and_tracked_during_terminal
 
     registry = str(uuid4())
     config = DetectionConfig(
-        token=TOKEN,
         device="cpu",
         catalog={"t": {}},
         default_model="t",

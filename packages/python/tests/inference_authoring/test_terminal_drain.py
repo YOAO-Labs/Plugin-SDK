@@ -19,7 +19,6 @@ def test_cpu_terminal_drain_auth_identity_and_irreversibility():
     registry = str(uuid4())
     provider = Provider()
     config = DetectionConfig(
-        token=TOKEN,
         device="cpu",
         catalog={"t": {}},
         default_model="t",
@@ -84,7 +83,6 @@ async def test_cpu_terminal_drain_waits_for_native_borrower_and_fences_new_work(
 
     registry = str(uuid4())
     config = DetectionConfig(
-        token=TOKEN,
         device="cpu",
         catalog={"t": {}},
         default_model="t",
@@ -139,7 +137,6 @@ async def test_cpu_terminal_drain_waits_for_native_borrower_and_fences_new_work(
 
 def test_cuda_cannot_use_bearer_only_cpu_terminal_drain():
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -175,7 +172,6 @@ def test_unqualified_bound_cuda_advertises_only_signed_terminal_control():
     registry = str(uuid4())
     key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -221,7 +217,6 @@ def test_cuda_terminal_drain_requires_and_consumes_signed_gpu_authority():
 
     provider = GpuProvider()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},

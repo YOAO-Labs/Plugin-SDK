@@ -29,7 +29,8 @@ def test_cpu_terminal_path_bypasses_only_routing_not_bearer(tmp_path, monkeypatc
     token_file.write_text(TOKEN, encoding="utf-8")
     monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", str(token_file))
     registry = str(uuid4())
-    config = DetectionConfig(token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t", expected_registry_id=registry)
+    monkeypatch.setenv("ROUTE_REGISTRY_ID", registry)
+    config = DetectionConfig( device="cpu", catalog={"t": {}}, default_model="t", expected_registry_id=registry)
     with TestClient(create_detection_app(Provider(), config)) as client:
         bind_route(client, registry, TOKEN)
         legacy_control = client.post(
@@ -62,9 +63,9 @@ def test_gpu_terminal_path_requires_bearer_and_gpu_signature_with_routing_bound(
     token_file.write_text(TOKEN, encoding="utf-8")
     monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", str(token_file))
     registry = str(uuid4())
+    monkeypatch.setenv("ROUTE_REGISTRY_ID", registry)
     key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},

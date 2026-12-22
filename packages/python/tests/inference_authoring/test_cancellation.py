@@ -25,7 +25,7 @@ async def test_cancelled_request_retains_model_until_native_predict_exits():
         def load(self, model_id, device, config):
             return model
 
-    app = create_detection_app(Provider(), DetectionConfig(token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t"))
+    app = create_detection_app(Provider(), DetectionConfig( device="cpu", catalog={"t": {}}, default_model="t"))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://plugin", headers={"Authorization": "Bearer " + TOKEN}) as client:
             request = asyncio.create_task(client.post("/predict", json={"tasks": [{"id": 1, "file_path": image_url()}], "context": {}}))
@@ -80,7 +80,6 @@ async def test_fetch_image_and_managed_receipt_threads_tracked_during_terminal_d
 
     registry = str(uuid4())
     config = DetectionConfig(
-        token=TOKEN,
         device="cpu",
         catalog={"t": {}},
         default_model="t",
@@ -134,7 +133,6 @@ async def test_fetch_image_and_managed_receipt_threads_tracked_during_terminal_d
     app2 = create_detection_app(
         Provider(),
         DetectionConfig(
-            token=TOKEN,
             device="cpu",
             catalog={"t": {}},
             default_model="t",

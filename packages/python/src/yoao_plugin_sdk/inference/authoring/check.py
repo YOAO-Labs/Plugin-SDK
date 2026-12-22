@@ -100,9 +100,7 @@ def _assert_matches(name: str, actual: Any, case: dict) -> None:
             raise ValueError(f"{name}: detection {i} did not match an expected class, box and score within the stated tolerances")
 
 
-def check_http(url: str, token: str, fixture_file: Path) -> dict[str, Any]:
-    if len(token) < 32:
-        raise ValueError("set YOAO_PLUGIN_TOKEN to the configured token (at least 32 characters)")
+def check_http(url: str, token: str | None, fixture_file: Path) -> dict[str, Any]:
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("--url must be an HTTP(S) service URL without credentials, query or fragment")
@@ -113,9 +111,10 @@ def check_http(url: str, token: str, fixture_file: Path) -> dict[str, Any]:
         response.raise_for_status()
         if response.json().get("status") != "ok":
             raise ValueError("/health did not report status=ok")
-        if client.get("setup").status_code not in (401, 403):
-            raise ValueError("/setup accepted a request without a token")
-        client.headers["Authorization"] = "Bearer " + token
+        if token is not None:
+            if client.get("setup").status_code not in (401, 403):
+                raise ValueError("/setup accepted a request without a token")
+            client.headers["Authorization"] = "Bearer " + token
         setup = client.get("setup")
         setup.raise_for_status()
         models = setup.json().get("models", [])
@@ -139,6 +138,6 @@ def check_http(url: str, token: str, fixture_file: Path) -> dict[str, Any]:
         local = {"tasks": [{"id": "local", "file_path": str(paths["multi"])}], "context": {"task": "detect"}}
         if client.post("predict", json=local).status_code not in (400, 422):
             raise ValueError("/predict accepted or failed to reject a local filesystem path")
-    return {"scope": "http-endpoint", "checks": {"health": True, "authentication": True, "setup": True,
+    return {"scope": "http-endpoint", "checks": {"health": True, "authentication": token is not None, "setup": True,
             "multi_detection": True, "empty_detection": True, "class_coordinates_score": True,
             "invalid_parameters": True, "local_path_rejected": True}, "managed_gpu_qualified": False}
