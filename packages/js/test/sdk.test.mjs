@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   EXTENSION_MANIFEST_SCHEMA,
+  FORMAT_ADAPTER_PROTOCOL_VERSION,
   INFERENCE_CAPABILITIES,
   INFERENCE_EXECUTION_MODES,
   INFERENCE_PROTOCOL_VERSION,
@@ -78,10 +79,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
         version: "1.0.0",
         publisher: "Test",
         license: "MIT",
-        protocol_version: "yoao-format-adapter/v1",
+        protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
         entrypoint: ["sh", "-c", "id"],
         capabilities: ["import"],
-        resource: { memory_mb: 128 },
         extension: {},
       }),
     /shell/,
@@ -96,10 +96,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
         version: "1.0.0",
         publisher: "Test",
         license: "MIT",
-        protocol_version: "yoao-format-adapter/v1",
+        protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
         entrypoint: ["python3", "-c", "print(1)"],
         capabilities: ["import"],
-        resource: { memory_mb: 128 },
         extension: {},
       }),
     /python -c/,
@@ -300,7 +299,8 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
   );
 });
 
-test("validateManifest accepts format_adapter v1 and v2 manifests and enforces extension rules", () => {
+test("validateManifest accepts format_adapter stdio-v1 manifests and rejects legacy v1/v2", () => {
+  assert.equal(FORMAT_ADAPTER_PROTOCOL_VERSION, "yoao-format-adapter/stdio-v1");
   const longMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   const baseFormatAdapter = {
     manifest_schema: EXTENSION_MANIFEST_SCHEMA,
@@ -310,25 +310,11 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     display_name: "LabelMe JSON",
     publisher: "YOAO Official",
     license: "MIT",
-    entrypoint: ["node", "src/server.mjs"],
+    protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
+    entrypoint: ["python", "-m", "labelme_json.adapter"],
     capabilities: ["import", "export"],
-    resource: { memory_mb: 128 },
   };
-  const validV1Ext = {
-    format_id: "labelme-json",
-    adapter_version: "1.0.0",
-    manifest_version: "1",
-    media_types: ["image"],
-    option_schema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        ignore_unsupported_shapes: { type: "boolean", default: true },
-      },
-    },
-    allowed_egress_hosts: ["api.example.com"],
-  };
-  const validV2Ext = {
+  const validExt = {
     format_id: "labelme-json",
     adapter_version: "2.0.0",
     manifest_version: "1",
@@ -356,39 +342,66 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
       },
       includes_media: false,
     },
-    allowed_egress_hosts: [],
   };
 
-  const v1 = validateManifest({
+  // Valid without resource and without artifact.
+  const stdioManifest = validateManifest({
     ...baseFormatAdapter,
-    version: "1.0.0",
-    protocol_version: "yoao-format-adapter/v1",
-    extension: validV1Ext,
+    extension: validExt,
   });
-  assert.equal(v1.protocol_version, "yoao-format-adapter/v1");
+  assert.equal(stdioManifest.protocol_version, "yoao-format-adapter/stdio-v1");
 
-  const v2 = validateManifest({
+  // Optional resource is accepted when valid, rejected when invalid.
+  const withResource = validateManifest({
     ...baseFormatAdapter,
-    protocol_version: "yoao-format-adapter/v2",
-    extension: validV2Ext,
+    resource: { memory_mb: 256 },
+    extension: validExt,
   });
-  assert.equal(v2.protocol_version, "yoao-format-adapter/v2");
-
+  assert.equal(withResource.resource.memory_mb, 256);
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v3",
-        extension: validV2Ext,
+        resource: { memory_mb: 8 },
+        extension: validExt,
       }),
-    /yoao-format-adapter\/v1 or yoao-format-adapter\/v2/,
+    /memory_mb/,
   );
+
+  // Rejects legacy HTTP v1, v2, and unknown protocols.
+  for (const legacyProtocol of [
+    "yoao-format-adapter/v1",
+    "yoao-format-adapter/v2",
+    "yoao-format-adapter/v3",
+  ]) {
+    assert.throws(
+      () =>
+        validateManifest({
+          ...baseFormatAdapter,
+          protocol_version: legacyProtocol,
+          extension: validExt,
+        }),
+      /yoao-format-adapter\/stdio-v1/,
+    );
+  }
+
+  // Rejects OCI artifact on format_adapter.
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, option_schema: {} },
+        artifact: `ghcr.io/yoao/labelme@sha256:${DIGEST_A}`,
+        extension: validExt,
+      }),
+    /must not carry an OCI artifact/,
+  );
+
+  // Rejects forbidden legacy extension keys.
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        extension: { ...validExt, option_schema: {} },
       }),
     /unexpected key: option_schema/,
   );
@@ -396,18 +409,18 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v1",
-        extension: { ...validV1Ext, import: { accept: [".json"], options: {} } },
+        extension: { ...validExt, allowed_egress_hosts: [] },
       }),
-    /unexpected key: import/,
+    /unexpected key: allowed_egress_hosts/,
   );
+
+  // Capability consistency.
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         capabilities: ["export"],
-        extension: validV2Ext,
+        extension: validExt,
       }),
     /requires 'import' capability/,
   );
@@ -415,19 +428,19 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         capabilities: ["import"],
-        extension: validV2Ext,
+        extension: validExt,
       }),
     /requires 'export' capability/,
   );
+
+  // Built-in format_id and group collision checks.
   for (const group of ["yolo", "coco", "png-mask", "mot", "native-json"]) {
     assert.throws(
       () =>
         validateManifest({
           ...baseFormatAdapter,
-          protocol_version: "yoao-format-adapter/v2",
-          extension: { ...validV2Ext, group },
+          extension: { ...validExt, group },
         }),
       /collides with a built-in format group/,
     );
@@ -436,8 +449,7 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, format_id: "coco" },
+        extension: { ...validExt, format_id: "coco" },
       }),
     /collides with a built-in format/,
   );
@@ -445,8 +457,7 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, group: null, group_description: null },
+        extension: { ...validExt, group: null, group_description: null },
       }),
     /require extension\.group/,
   );
@@ -454,9 +465,8 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         extension: {
-          ...validV2Ext,
+          ...validExt,
           import: { accept: ["application/" + "a".repeat(117)], options: {} },
         },
       }),
@@ -466,9 +476,8 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         extension: {
-          ...validV2Ext,
+          ...validExt,
           export: {
             options: {
               type: "object",
@@ -479,15 +488,6 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
         },
       }),
     /'overwrite' is reserved/,
-  );
-  assert.throws(
-    () =>
-      validateManifest({
-        ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, allowed_egress_hosts: ["127.0.0.1"] },
-      }),
-    /forbidden egress host/,
   );
 });
 

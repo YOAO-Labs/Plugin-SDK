@@ -19,17 +19,14 @@ from pydantic import (
 
 from yoao_plugin_sdk._validators import (
     _validate_printable_text,
-    validate_egress_host,
     validate_homepage,
 )
 from yoao_plugin_sdk.format_adapter import (
-    FORMAT_ADAPTER_PROTOCOL_V1,
-    FORMAT_ADAPTER_PROTOCOL_V2,
-    FormatAdapterExportSpecV2,
-    FormatAdapterImportSpecV2,
+    FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
+    FormatAdapterExportSpec,
+    FormatAdapterImportSpec,
     _validate_format_id,
     _validate_group_id,
-    _validate_option_schema,
 )
 
 EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1"
@@ -89,7 +86,7 @@ _MAX_MANIFEST_BYTES = 65536
 _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
     "inference": (INFERENCE_PROTOCOL_VERSION,),
     "notification_channel": ("yoao-notification-channel/v1",),
-    "format_adapter": (FORMAT_ADAPTER_PROTOCOL_V1, FORMAT_ADAPTER_PROTOCOL_V2),
+    "format_adapter": (FORMAT_ADAPTER_PROTOCOL_STDIO_V1,),
     "trainer": ("yoao-trainer/v1",),
     "theme": ("yoao-theme/v1",),
 }
@@ -497,54 +494,8 @@ class InferenceExtensionV1(BaseModel):
         return self
 
 
-class FormatAdapterExtensionV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    format_id: StrictStr
-    adapter_version: StrictStr = Field(min_length=1, max_length=64)
-    manifest_version: StrictStr = Field(default="1", min_length=1, max_length=32)
-    media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
-    option_schema: dict[str, Any] = Field(default_factory=dict)
-    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
-
-    @field_validator("format_id")
-    @classmethod
-    def _validate_format_id_field(cls, value: str) -> str:
-        return _validate_format_id(value)
-
-    @field_validator("adapter_version")
-    @classmethod
-    def _validate_adapter_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=64, label="adapter_version")
-
-    @field_validator("manifest_version")
-    @classmethod
-    def _validate_manifest_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=32, label="manifest_version")
-
-    @field_validator("media_types")
-    @classmethod
-    def _validate_media_types(cls, value: list[str]) -> list[str]:
-        if len(set(value)) != len(value):
-            raise ValueError("media_types must not contain duplicates")
-        return value
-
-    @field_validator("option_schema")
-    @classmethod
-    def _validate_option_schema_field(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return _validate_option_schema(value)
-
-    @field_validator("allowed_egress_hosts")
-    @classmethod
-    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
-        cleaned = [validate_egress_host(host) for host in value]
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("allowed_egress_hosts must not contain duplicates")
-        return cleaned
-
-
-class FormatAdapterExtensionV2(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class FormatAdapterExtensionStdioV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     format_id: StrictStr
     adapter_version: StrictStr = Field(min_length=1, max_length=64)
@@ -553,9 +504,8 @@ class FormatAdapterExtensionV2(BaseModel):
     group_label: StrictStr | None = None
     group_description: StrictStr | None = None
     media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
-    import_spec: FormatAdapterImportSpecV2 | None = Field(default=None, alias="import")
-    export_spec: FormatAdapterExportSpecV2 | None = Field(default=None, alias="export")
-    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
+    import_spec: FormatAdapterImportSpec | None = Field(default=None, alias="import")
+    export_spec: FormatAdapterExportSpec | None = Field(default=None, alias="export")
 
     @field_validator("format_id")
     @classmethod
@@ -602,16 +552,8 @@ class FormatAdapterExtensionV2(BaseModel):
             raise ValueError("media_types must not contain duplicates")
         return value
 
-    @field_validator("allowed_egress_hosts")
-    @classmethod
-    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
-        cleaned = [validate_egress_host(host) for host in value]
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("allowed_egress_hosts must not contain duplicates")
-        return cleaned
-
     @model_validator(mode="after")
-    def _validate_group_fields(self) -> FormatAdapterExtensionV2:
+    def _validate_group_fields(self) -> FormatAdapterExtensionStdioV1:
         if self.group is None and (
             self.group_label is not None or self.group_description is not None
         ):
@@ -772,16 +714,13 @@ class ExtensionManifestV1(BaseModel):
         elif self.extension_point == "format_adapter":
             if not self.entrypoint:
                 raise ValueError("format_adapter manifest requires entrypoint")
-            if self.resource is None:
-                raise ValueError("format_adapter manifest requires resource.memory_mb")
-            if self.protocol_version == FORMAT_ADAPTER_PROTOCOL_V1:
-                FormatAdapterExtensionV1.model_validate(self.extension)
-            else:
-                parsed_format_ext = FormatAdapterExtensionV2.model_validate(self.extension)
-                if parsed_format_ext.import_spec is not None and "import" not in self.capabilities:
-                    raise ValueError("format_adapter extension.import requires 'import' capability")
-                if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
-                    raise ValueError("format_adapter extension.export requires 'export' capability")
+            if self.artifact is not None:
+                raise ValueError("format_adapter manifest must not carry an OCI artifact")
+            parsed_format_ext = FormatAdapterExtensionStdioV1.model_validate(self.extension)
+            if parsed_format_ext.import_spec is not None and "import" not in self.capabilities:
+                raise ValueError("format_adapter extension.import requires 'import' capability")
+            if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
+                raise ValueError("format_adapter extension.export requires 'export' capability")
         elif self.extension_point != "theme":
             if not self.entrypoint:
                 raise ValueError(f"{self.extension_point} manifest requires entrypoint")
@@ -792,6 +731,8 @@ class ExtensionManifestV1(BaseModel):
     def bind_artifact(self, digest_ref: str) -> ExtensionManifestV1:
         if self.artifact is not None:
             raise ValueError("image manifest must not embed artifact before installation")
+        if self.extension_point == "format_adapter":
+            raise ValueError("format_adapter manifest cannot bind an OCI artifact")
         if (
             self.extension_point == "inference"
             and self.extension.get("execution_mode") in {"direct", "uv_venv"}

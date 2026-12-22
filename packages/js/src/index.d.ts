@@ -1,6 +1,7 @@
 export const EXTENSION_MANIFEST_SCHEMA: "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION: "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION: "2.0";
+export const FORMAT_ADAPTER_PROTOCOL_VERSION: "yoao-format-adapter/stdio-v1";
 export const INFERENCE_EXECUTION_MODES: readonly ["container", "direct", "uv_venv"];
 export const TARGET_OS_VALUES: readonly ["linux", "darwin", "windows"];
 export const TARGET_ARCH_VALUES: readonly ["amd64", "arm64"];
@@ -167,7 +168,30 @@ export interface InferenceExtensionV1 {
 export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";
 export type NotificationChannelCapability = "deliver" | "verify_address";
 export type FormatAdapterCapability = "import" | "export";
+export type FormatAdapterMediaType = "image" | "video" | "lidar";
 export type ThemeCapability = "light" | "dark" | "theme.light" | "theme.dark" | "wcag-aa";
+
+export interface FormatAdapterImportSpecV1 {
+  accept?: string[];
+  options?: Record<string, unknown>;
+}
+
+export interface FormatAdapterExportSpecV1 {
+  options?: Record<string, unknown>;
+  includes_media?: boolean;
+}
+
+export interface FormatAdapterExtensionStdioV1 {
+  format_id: string;
+  adapter_version: string;
+  manifest_version?: string;
+  group?: string | null;
+  group_label?: string | null;
+  group_description?: string | null;
+  media_types: FormatAdapterMediaType[];
+  import?: FormatAdapterImportSpecV1 | null;
+  export?: FormatAdapterExportSpecV1 | null;
+}
 
 export interface ExtensionManifestBaseV1 {
   manifest_schema: "yoao-extension-manifest/v1";
@@ -211,11 +235,12 @@ export interface NotificationChannelExtensionManifestV1 extends ExtensionManifes
 
 export interface FormatAdapterExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension_point: "format_adapter";
-  protocol_version: "yoao-format-adapter/v1" | "yoao-format-adapter/v2";
+  protocol_version: "yoao-format-adapter/stdio-v1";
   capabilities: FormatAdapterCapability[];
   entrypoint: string[];
-  resource: { memory_mb: number };
-  extension?: Record<string, unknown>;
+  resource?: { memory_mb: number } | null;
+  artifact?: null;
+  extension: FormatAdapterExtensionStdioV1;
 }
 
 export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {

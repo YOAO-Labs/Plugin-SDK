@@ -1,6 +1,7 @@
 export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION = "2.0";
+export const FORMAT_ADAPTER_PROTOCOL_VERSION = "yoao-format-adapter/stdio-v1";
 
 export const INFERENCE_EXECUTION_MODES = Object.freeze(["container", "direct", "uv_venv"]);
 export const TARGET_OS_VALUES = Object.freeze(["linux", "darwin", "windows"]);
@@ -37,7 +38,7 @@ export const INFERENCE_CAPABILITIES = Object.freeze([
 const PROTOCOLS_BY_POINT = Object.freeze({
   inference: Object.freeze([INFERENCE_PROTOCOL_VERSION]),
   notification_channel: Object.freeze(["yoao-notification-channel/v1"]),
-  format_adapter: Object.freeze(["yoao-format-adapter/v1", "yoao-format-adapter/v2"]),
+  format_adapter: Object.freeze([FORMAT_ADAPTER_PROTOCOL_VERSION]),
   trainer: Object.freeze(["yoao-trainer/v1"]),
   theme: Object.freeze(["yoao-theme/v1"]),
 });
@@ -160,15 +161,7 @@ const BUILTIN_FORMAT_IDS = new Set([
   "voc",
 ]);
 const BUILTIN_FORMAT_GROUPS = new Set(["yolo", "coco", "png-mask", "mot", "native-json"]);
-const FORMAT_ADAPTER_V1_EXTENSION_KEYS = new Set([
-  "format_id",
-  "adapter_version",
-  "manifest_version",
-  "media_types",
-  "option_schema",
-  "allowed_egress_hosts",
-]);
-const FORMAT_ADAPTER_V2_EXTENSION_KEYS = new Set([
+const FORMAT_ADAPTER_STDIO_V1_EXTENSION_KEYS = new Set([
   "format_id",
   "adapter_version",
   "manifest_version",
@@ -178,7 +171,6 @@ const FORMAT_ADAPTER_V2_EXTENSION_KEYS = new Set([
   "media_types",
   "import",
   "export",
-  "allowed_egress_hosts",
 ]);
 const FORMAT_ADAPTER_IMPORT_KEYS = new Set(["accept", "options"]);
 const FORMAT_ADAPTER_EXPORT_KEYS = new Set(["options", "includes_media"]);
@@ -211,7 +203,6 @@ const FORMAT_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 const GROUP_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const ACCEPT_EXT_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
 const ACCEPT_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/(\*|[a-z0-9][a-z0-9.+_-]*)$/;
-const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const OCI_DIGEST_RE =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -925,51 +916,9 @@ function validateAcceptEntry(value) {
   }
 }
 
-function validateEgressHost(host) {
-  if (
-    typeof host !== "string" ||
-    !host ||
-    host !== host.trim() ||
-    host.length > 253 ||
-    hasControlChars(host)
-  ) {
-    throw new Error("allowed_egress_hosts entries must be valid hostnames");
-  }
-  if (host.includes("://") || host.includes("/") || host.includes(":") || host.includes("*")) {
-    throw new Error("allowed_egress_hosts entries must be plain hostnames");
-  }
-  const lowered = host.replace(/\.+$/, "").toLowerCase();
-  if (!lowered || isForbiddenPublicHost(lowered)) {
-    throw new Error(`forbidden egress host: ${host}`);
-  }
-  if (IPV4_RE.test(lowered)) {
-    return lowered;
-  }
-  let asciiHost;
-  try {
-    asciiHost = new URL(`https://${lowered}`).hostname.toLowerCase();
-  } catch {
-    throw new Error(`invalid egress hostname: ${host}`);
-  }
-  if (
-    !asciiHost ||
-    asciiHost.length > 253 ||
-    isForbiddenPublicHost(asciiHost) ||
-    asciiHost.split(".").some((label) => !DOMAIN_LABEL_RE.test(label))
-  ) {
-    throw new Error(`invalid egress hostname: ${host}`);
-  }
-  return asciiHost;
-}
-
 function validateFormatAdapterExtension(ext, manifest, seenCaps) {
   assertPlainObject(ext, "format_adapter extension");
-  const isV2 = manifest.protocol_version === "yoao-format-adapter/v2";
-  assertAllowedKeys(
-    ext,
-    isV2 ? FORMAT_ADAPTER_V2_EXTENSION_KEYS : FORMAT_ADAPTER_V1_EXTENSION_KEYS,
-    "format_adapter extension",
-  );
+  assertAllowedKeys(ext, FORMAT_ADAPTER_STDIO_V1_EXTENSION_KEYS, "format_adapter extension");
   if (typeof ext.format_id !== "string" || !FORMAT_ID_RE.test(ext.format_id)) {
     throw new Error("extension.format_id must match ^[a-z][a-z0-9_-]{1,63}$");
   }
@@ -992,25 +941,6 @@ function validateFormatAdapterExtension(ext, manifest, seenCaps) {
       throw new Error("extension.media_types must not contain duplicates");
     }
     seenMedia.add(mediaType);
-  }
-  if (ext.allowed_egress_hosts !== undefined) {
-    if (!Array.isArray(ext.allowed_egress_hosts) || ext.allowed_egress_hosts.length > 32) {
-      throw new Error("extension.allowed_egress_hosts must be an array with at most 32 entries");
-    }
-    const seenHosts = new Set();
-    for (const host of ext.allowed_egress_hosts) {
-      const normalized = validateEgressHost(host);
-      if (seenHosts.has(normalized)) {
-        throw new Error("extension.allowed_egress_hosts must not contain duplicates");
-      }
-      seenHosts.add(normalized);
-    }
-  }
-  if (!isV2) {
-    if (ext.option_schema !== undefined) {
-      validateOptionSchema(ext.option_schema, "extension.option_schema");
-    }
-    return;
   }
   if (ext.group !== undefined && ext.group !== null) {
     if (typeof ext.group !== "string" || !GROUP_ID_RE.test(ext.group)) {
@@ -1145,7 +1075,12 @@ export function validateManifest(manifest) {
     validateInferenceExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "format_adapter") {
     validateEntrypoint(manifest.entrypoint, point);
-    validateResource(manifest.resource, point);
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("format_adapter manifest must not carry an OCI artifact");
+    }
+    if (manifest.resource !== undefined && manifest.resource !== null) {
+      validateResource(manifest.resource, point);
+    }
     validateFormatAdapterExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "theme") {
     if (manifest.entrypoint !== undefined && manifest.entrypoint !== null) {
