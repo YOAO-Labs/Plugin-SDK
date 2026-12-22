@@ -4,11 +4,10 @@
 
 面向独立 YOAO（**You Only Annotate Once**）插件开发者的多语言插件 SDK、CLI 与共享运行时仓库。
 
-本仓库基于统一的 `yoao-extension-manifest/v1` 清单规范，覆盖 YOAO 全部五个扩展点：
+本仓库基于统一的 `yoao-extension-manifest/v1` 清单规范，覆盖 YOAO 全部四个扩展点：
 
 - `inference`：推理服务（`yoao-inference/v2`，支持 `container` 与 `direct` 模式）
 - `trainer`：训练器（`yoao-trainer/v1`）
-- `notification_channel`：通知渠道（`yoao-notification-channel/v1`）
 - `format_adapter`：格式适配器（`yoao-format-adapter/stdio-v1`）
 - `theme`：声明式主题（`yoao-theme/v1`）
 
@@ -25,18 +24,17 @@ Python 3.10、3.11 或 3.12 插件均安装统一的 `yoao-plugin-sdk` 分发包
 
 | Extra | 模块命名空间 | 适用范围 |
 | --- | --- | --- |
-| 基础包（`yoao-plugin-sdk`） | `yoao_plugin_sdk.{manifest,auth,cli,inference,trainer,notification,format_adapter}` | 清单校验、鉴权辅助、`yoao-plugin` 基础命令（`version`、`validate`、`init`、`format check`、`trainer check`）、stdio 格式适配器运行时（`run_stdio_adapter`）、各扩展点协议模型与零 ML 依赖的训练器公共运行时组件（仅依赖 `pydantic>=2.5`） |
+| 基础包（`yoao-plugin-sdk`） | `yoao_plugin_sdk.{manifest,auth,cli,inference,trainer,format_adapter}` | 清单校验、鉴权辅助、`yoao-plugin` 基础命令（`version`、`validate`、`init`、`format check`、`trainer check`）、stdio 格式适配器运行时（`run_stdio_adapter`）、各扩展点协议模型与零 ML 依赖的训练器公共运行时组件（仅依赖 `pydantic>=2.5`） |
 | `[inference-runtime]` | `yoao_plugin_sdk.inference.runtime` | 模型 LRU 池、有状态追踪会话、受管 GPU 生命周期与 `plugin_service` 路由及鉴权集成 |
 | `[inference]` | `yoao_plugin_sdk.inference`、`yoao_plugin_sdk.inference.authoring` | 检测插件开发接口（`create_detection_app`）及 `yoao-plugin` 的 `dev`、`check`、`build` 命令 |
 | `[mask]` | `yoao_plugin_sdk.inference.mask_utils` | 掩码转多边形、COCO RLE 编解码与交互式提示适配器 |
 | `[qualification]` | `yoao_plugin_sdk.inference.runtime.qualification_http` | 本地环回路由准入校验辅助 |
-| `[notification]` | `yoao_plugin_sdk.notification` | 附加 `httpx` 依赖，用于通知渠道 HTTP 服务 |
 | `[trainer]` | `yoao_plugin_sdk.trainer` | 训练器扩展点 extra（当前无基础包之外的额外运行时依赖） |
 | `[format]` | `yoao_plugin_sdk.format_adapter` | 格式适配器扩展点 extra（当前无基础包之外的额外运行时依赖） |
 
 `yoao-plugin-sdk` 不会锁定 PyTorch 或 TorchVision 版本，每个插件的虚拟环境或容器镜像自行管理其机器学习框架与 CUDA 栈。
 
-基础包 `yoao-plugin-sdk`、`[mask]`、`[notification]`、`[trainer]`、`[format]` 以及 `@yoao/plugin-sdk` 均可独立使用，不依赖平台契约包；仅 `[inference-runtime]` 和 `[inference]` 需要依赖由 [YOAO](https://github.com/YOAO-Labs/YOAO) 提供的便携契约包 `yoao-sdk[protocol]`。
+基础包 `yoao-plugin-sdk`、`[mask]`、`[trainer]`、`[format]` 以及 `@yoao/plugin-sdk` 均可独立使用，不依赖平台契约包；仅 `[inference-runtime]` 和 `[inference]` 需要依赖由 [YOAO](https://github.com/YOAO-Labs/YOAO) 提供的便携契约包 `yoao-sdk[protocol]`。
 
 ## 快速上手
 

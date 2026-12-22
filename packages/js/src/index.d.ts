@@ -49,7 +49,6 @@ export const PREVIEW_MAX_OUTPUT_BYTES: number;
 
 export type ExtensionPoint =
   | "inference"
-  | "notification_channel"
   | "format_adapter"
   | "trainer"
   | "theme";
@@ -166,7 +165,6 @@ export interface InferenceExtensionV1 {
 }
 
 export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";
-export type NotificationChannelCapability = "deliver" | "verify_address";
 export type FormatAdapterCapability = "import" | "export";
 export type FormatAdapterMediaType = "image" | "video" | "lidar";
 export type ThemeCapability = "light" | "dark" | "theme.light" | "theme.dark" | "wcag-aa";
@@ -224,15 +222,6 @@ export interface TrainerExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension?: Record<string, unknown>;
 }
 
-export interface NotificationChannelExtensionManifestV1 extends ExtensionManifestBaseV1 {
-  extension_point: "notification_channel";
-  protocol_version: "yoao-notification-channel/v1";
-  capabilities: NotificationChannelCapability[];
-  entrypoint: string[];
-  resource: { memory_mb: number };
-  extension?: Record<string, unknown>;
-}
-
 export interface FormatAdapterExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension_point: "format_adapter";
   protocol_version: "yoao-format-adapter/stdio-v1";
@@ -255,7 +244,6 @@ export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
 export type ExtensionManifestV1 =
   | InferenceExtensionManifestV1
   | TrainerExtensionManifestV1
-  | NotificationChannelExtensionManifestV1
   | FormatAdapterExtensionManifestV1
   | ThemeExtensionManifestV1;
 

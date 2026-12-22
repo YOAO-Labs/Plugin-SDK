@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across all five extension points (`inference`, `trainer`, `notification_channel`, `format_adapter`, and `theme`). See the [Plugin-SDK repository README](../../README.md) for workspace overview and related repositories.
+Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across all four extension points (`inference`, `trainer`, `format_adapter`, and `theme`). See the [Plugin-SDK repository README](../../README.md) for workspace overview and related repositories.
 
 ## Capabilities
 
@@ -13,7 +13,6 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 - **Protocol models**:
   - `yoao_plugin_sdk.inference`: `yoao-inference/v2` manifest models and capability constants.
   - `yoao_plugin_sdk.trainer`: `yoao-trainer/v1` contract models (`TrainerCapabilitiesV1`, `ValidateConfigResultV1`, `TrainSpecV1`, `TrainEventV1`, `TrainReceiptV1`, `PreviewSpecV1`, `PreviewReportV1`, and related types), atomic file I/O (`digest_file`, `atomic_write_bytes`, `atomic_write_json`, `immutable_copy`, `sync_directory`), structured errors (`TrainerError`, `InputMismatchError`, `NativeConfigurationMismatch`, `NativeRuntimeMismatch`, `DatasetContractError`, `classify_failure`, `sanitize_failure_message`), runtime helpers (`EventEmitter`, `CheckpointSlotStore`, `SUPERVISOR_OWNED_ARTIFACTS`, `build_artifact_entry`, `load_dataset_identity`, `run_with_signal_receipt`), frozen input membership prover (`InputMembership`, `POLICY_DIGEST`), pure-stdlib dataset and lineage checks (`validate_source_lineage`, `validate_frozen_manifest_core`, `validate_sample_files`, `validate_yolo_bbox_label`), strict schema and metric helpers (`validate_value`, `normalized`, `metrics_of`, `hash_source_files`), and the `TrainerPlugin` CLI driver (`run_trainer_cli`, `build_trainer_parser`).
-  - `yoao_plugin_sdk.notification`: `yoao-notification-channel/v1` models (`DeliveryEnvelope`, `DeliverRequest`, `DeliverResult`).
   - `yoao_plugin_sdk.format_adapter`: `yoao-format-adapter/stdio-v1` stdio NDJSON runtime (`run_stdio_adapter`, `resolve_confined_path`, `StdioAdapterError`) and protocol models (`FormatAdapterImportSpec`, `FormatAdapterExportSpec`, `ParsedAnnotation`, `ParsedItem`, `ExportTaskRecord`, `ExportFile`, `ExportMediaRef`, `ImportContext`, `ExportContext`).
 - **Base CLI** (`yoao-plugin`): `version`, `init` (including `--type format_adapter` and `--type trainer --example`), `validate`, `format check`, and `trainer check`.
 
@@ -24,7 +23,6 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 - `[mask]` (`yoao_plugin_sdk.inference.mask_utils`): `mask_to_polygon`, `mask_to_multi_polygon`, `mask_to_preview_polygon`, `normalize_coords`, COCO RLE codecs (`encode_coco_rle`, `decode_coco_rle`, `validate_coco_rle`), and prompt adapters.
 - `[qualification]` (`yoao_plugin_sdk.inference.runtime.qualification_http`): ephemeral loopback HTTP client and route-admission helper for local qualification runs.
 - For a managed, weight-free uv installation, call `inference.runtime.uv_qualification.qualify_uv_gpu` at startup. The launcher must start the process in the package root and set `YOAO_PLUGIN_LOCKFILE` to the selected lockfile's relative path. Qualification hashes that file, checks the CUDA device UUID, and measures two pool allocation and release cycles. The lockfile must be a regular file inside the package. No path component may be a symlink. Bind the report's `boot_id` to `ManagedGpuLifecycle`. Inside the serialized, admitted builder, call `verify_model` with a verified model identity and a cold builder before serving that model. This does not qualify an OCI image or replace signed GPU admission.
-- `[notification]`: adds `httpx` for notification channel HTTP servers.
 - `[trainer]` and `[format]`: extension-point extras with no extra runtime dependencies beyond the base package.
 
 `[inference-runtime]` and `[inference]` depend on `yoao-sdk[protocol]` from [YOAO](https://github.com/YOAO-Labs/YOAO). All other extras work standalone without `yoao-sdk`. `yoao-plugin-sdk` never pins PyTorch or TorchVision.
@@ -55,7 +53,6 @@ python -m pip install -e .
 
 # Optional extras
 python -m pip install -e ".[mask]"
-python -m pip install -e ".[notification]"
 python -m pip install -e ".[dev]"
 ```
 

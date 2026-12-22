@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
 import stat
@@ -43,7 +45,6 @@ from yoao_plugin_sdk.format_adapter import (
     ParsedItem,
 )
 from yoao_plugin_sdk.inference import INFERENCE_PROTOCOL_VERSION, SUPPORTED_CAPABILITIES
-from yoao_plugin_sdk.notification import DeliverRequest, DeliverResult, DeliveryEnvelope
 from yoao_plugin_sdk.trainer import (
     PREVIEW_MAX_POOL_BYTES,
     PREVIEW_MAX_SOURCE_BYTES,
@@ -234,19 +235,6 @@ def test_auth_and_protocol_models(tmp_path: Path) -> None:
     assert read_secret({"T_FILE": str(secret_file)}, "T", "T_FILE") == "super-secret"
     assert verify_bearer_token("Bearer super-secret", "super-secret") is True
     assert verify_bearer_token("Bearer wrong", "super-secret") is False
-
-    req = DeliverRequest(
-        channel_id="feishu_dm",
-        envelope=DeliveryEnvelope(
-            event="task.rejected",
-            delivery_id="11111111-1111-4111-8111-111111111111",
-            occurred_at="2026-11-25T00:00:00Z",
-            data={"task_display_id": "T-1"},
-        ),
-        recipient_address={"open_id": "ou_123"},
-    )
-    assert req.channel_id == "feishu_dm"
-    assert DeliverResult(status="delivered", provider_message_id="om_1").status == "delivered"
 
     item = ParsedItem(
         media_path="a.jpg",
@@ -911,34 +899,53 @@ def test_trainer_package_preserves_exports_and_has_zero_ml_imports() -> None:
     assert json.loads(out) == []
 
 
-def test_deliver_result_and_train_event_validators_enforce_status_and_kind_invariants() -> None:
-    # DeliverResult valid variants
-    delivered = DeliverResult(status="delivered", provider_message_id="msg-1")
-    assert set(delivered.model_dump().keys()) == {
-        "status",
-        "provider_message_id",
-        "reason",
-        "retry_after_seconds",
-    }
-    assert DeliverResult(status="delivered").provider_message_id is None
-    assert DeliverResult(status="retryable", reason="rate limited", retry_after_seconds=30).retry_after_seconds == 30
-    assert DeliverResult(status="permanent", reason="invalid recipient").retry_after_seconds is None
+def test_manifest_and_cli_reject_removed_notification_channel(tmp_path: Path) -> None:
+    assert "notification_channel" not in EXTENSION_POINTS
+    assert EXTENSION_POINTS == ("inference", "format_adapter", "trainer", "theme")
+    assert importlib.util.find_spec("yoao_plugin_sdk.notification") is None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("yoao_plugin_sdk.notification")
 
-    # DeliverResult illegal combinations
-    for bad_deliver in (
-        {"status": "delivered", "reason": "should not exist"},
-        {"status": "delivered", "retry_after_seconds": 10},
-        {"status": "delivered", "provider_message_id": "   "},
-        {"status": "retryable"},
-        {"status": "retryable", "reason": "   "},
-        {"status": "retryable", "reason": "err", "provider_message_id": "msg-1"},
-        {"status": "permanent"},
-        {"status": "permanent", "reason": "err", "provider_message_id": "msg-1"},
-        {"status": "permanent", "reason": "err", "retry_after_seconds": 30},
-    ):
-        with pytest.raises(ValidationError):
-            DeliverResult.model_validate(bad_deliver)
+    with pytest.raises(ValidationError):
+        ExtensionManifestV1.model_validate(
+            {
+                "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+                "extension_point": "notification_channel",
+                "plugin_id": "legacy.notification.feishu",
+                "version": "1.0.0",
+                "publisher": "Legacy Publisher",
+                "license": "MIT",
+                "protocol_version": "yoao-notification-channel/v1",
+                "entrypoint": ["python", "-m", "plugin.server"],
+                "capabilities": ["deliver", "verify_address"],
+                "resource": {"memory_mb": 128},
+                "extension": {"channel_id": "feishu_dm"},
+            }
+        )
 
+    with pytest.raises(ValidationError):
+        ExtensionManifestV1.model_validate(
+            {
+                "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+                "extension_point": "trainer",
+                "plugin_id": "legacy.notification.protocol",
+                "version": "1.0.0",
+                "publisher": "Legacy Publisher",
+                "license": "MIT",
+                "protocol_version": "yoao-notification-channel/v1",
+                "entrypoint": ["python", "-m", "plugin.trainer"],
+                "capabilities": ["train"],
+                "resource": {"memory_mb": 128},
+                "extension": {},
+            }
+        )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["init", "--type", "notification_channel", str(tmp_path / "notif")])
+    assert exc_info.value.code == 2
+
+
+def test_train_event_validator_enforces_kind_invariants() -> None:
     # TrainEventV1 kind-coupled invariants (and zero extra serialized fields)
     valid_events = [
         TrainEventV1(seq=1, kind="phase", phase="preparing"),

@@ -37,7 +37,6 @@ export const INFERENCE_CAPABILITIES = Object.freeze([
 
 const PROTOCOLS_BY_POINT = Object.freeze({
   inference: Object.freeze([INFERENCE_PROTOCOL_VERSION]),
-  notification_channel: Object.freeze(["yoao-notification-channel/v1"]),
   format_adapter: Object.freeze([FORMAT_ADAPTER_PROTOCOL_VERSION]),
   trainer: Object.freeze(["yoao-trainer/v1"]),
   theme: Object.freeze(["yoao-theme/v1"]),
@@ -45,7 +44,6 @@ const PROTOCOLS_BY_POINT = Object.freeze({
 
 const CAPABILITIES_BY_POINT = Object.freeze({
   inference: new Set(INFERENCE_CAPABILITIES),
-  notification_channel: new Set(["deliver", "verify_address"]),
   format_adapter: new Set(["import", "export"]),
   trainer: new Set(["train", "evaluate", "preview", "export_weights"]),
   theme: new Set(["light", "dark", "theme.light", "theme.dark", "wcag-aa"]),

@@ -32,7 +32,6 @@ from yoao_plugin_sdk.format_adapter import (
 EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1"
 EXTENSION_POINTS = (
     "inference",
-    "notification_channel",
     "format_adapter",
     "trainer",
     "theme",
@@ -85,7 +84,6 @@ _MAX_MANIFEST_BYTES = 65536
 
 _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
     "inference": (INFERENCE_PROTOCOL_VERSION,),
-    "notification_channel": ("yoao-notification-channel/v1",),
     "format_adapter": (FORMAT_ADAPTER_PROTOCOL_STDIO_V1,),
     "trainer": ("yoao-trainer/v1",),
     "theme": ("yoao-theme/v1",),
@@ -93,7 +91,6 @@ _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
 
 _CAPABILITIES_BY_POINT: dict[str, frozenset[str]] = {
     "inference": frozenset(INFERENCE_CAPABILITIES),
-    "notification_channel": frozenset({"deliver", "verify_address"}),
     "format_adapter": frozenset({"import", "export"}),
     "trainer": frozenset({"train", "evaluate", "preview", "export_weights"}),
     "theme": frozenset({"light", "dark", "theme.light", "theme.dark", "wcag-aa"}),
@@ -566,7 +563,7 @@ class ExtensionManifestV1(BaseModel):
 
     manifest_schema: Literal["yoao-extension-manifest/v1"]
     extension_point: Literal[
-        "inference", "notification_channel", "format_adapter", "trainer", "theme"
+        "inference", "format_adapter", "trainer", "theme"
     ]
     plugin_id: StrictStr = Field(min_length=1, max_length=128)
     version: StrictStr = Field(min_length=1, max_length=128)

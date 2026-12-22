@@ -16,33 +16,6 @@ from yoao_plugin_sdk.manifest import (
 
 def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
     slug = name.strip().lower().replace("_", "-")
-    if extension_point == "notification_channel":
-        return {
-            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
-            "extension_point": "notification_channel",
-            "plugin_id": f"custom.notification.{slug}",
-            "version": "0.1.0",
-            "display_name": name,
-            "description": f"Custom YOAO notification channel plugin ({name}).",
-            "publisher": "Custom Publisher",
-            "license": "MIT",
-            "protocol_version": "yoao-notification-channel/v1",
-            "entrypoint": ["python", "-m", "plugin.server"],
-            "capabilities": ["deliver", "verify_address"],
-            "resource": {"memory_mb": 128},
-            "extension": {
-                "channel_id": slug.replace("-", "_"),
-                "address_schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["recipient_id"],
-                    "properties": {
-                        "recipient_id": {"type": "string", "minLength": 1, "maxLength": 128}
-                    },
-                },
-                "allowed_egress_hosts": [],
-            },
-        }
     if extension_point == "format_adapter":
         return {
             "manifest_schema": EXTENSION_MANIFEST_SCHEMA,

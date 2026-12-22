@@ -6,7 +6,7 @@
 
 ## 核心能力
 
-- **清单校验**：导出 `validateManifest`、`EXTENSION_MANIFEST_SCHEMA`、`FORMAT_ADAPTER_PROTOCOL_VERSION`（`yoao-format-adapter/stdio-v1`）及 `yoao-inference/v2` 常量（`INFERENCE_PROTOCOL_VERSION`、`INFERENCE_WIRE_PROTOCOL_VERSION`、`INFERENCE_EXECUTION_MODES`、`INFERENCE_TASK_VALUES`、`INFERENCE_CAPABILITIES`），支持离线校验 `inference`（含 `container`、`uv_venv` 与 `direct` 模式）、`trainer`、`notification_channel`、`format_adapter`（`yoao-format-adapter/stdio-v1`）、`theme` 五类 `yoao-extension-manifest/v1` 清单。
+- **清单校验**：导出 `validateManifest`、`EXTENSION_MANIFEST_SCHEMA`、`FORMAT_ADAPTER_PROTOCOL_VERSION`（`yoao-format-adapter/stdio-v1`）及 `yoao-inference/v2` 常量（`INFERENCE_PROTOCOL_VERSION`、`INFERENCE_WIRE_PROTOCOL_VERSION`、`INFERENCE_EXECUTION_MODES`、`INFERENCE_TASK_VALUES`、`INFERENCE_CAPABILITIES`），支持离线校验 `inference`（含 `container`、`uv_venv` 与 `direct` 模式）、`trainer`、`format_adapter`（`yoao-format-adapter/stdio-v1`）、`theme` 四类 `yoao-extension-manifest/v1` 清单。
 - **声明式主题校验**：导出 `validateThemeTokens`，校验 `light` 与 `dark` 模式下的 `--sc-*` 语义 CSS Token，拒绝 `url(...)`、`@import`、`javascript:` 等 CSS 注入与非法值，不执行第三方 JavaScript。
 - **训练器契约校验**：导出 `TRAINER_PROTOCOL_VERSION`、`SHA256_PATTERN`、预览限额常量（`PREVIEW_*`）、`canonicalJsonDigest` 及 `yoao-trainer/v1` 校验函数（`validateServingCompatibility`、`validateTrainerCapabilities`、`validateConfigResult`、`validateTrainSpec`、`validateTrainEvent`、`validateTrainReceipt`、`validatePreviewSpec`、`validatePreviewReport`）。
 - **鉴权辅助**：导出 `verifyBearerToken`（基于 `crypto.timingSafeEqual` 的恒定时间 Bearer 鉴权）与 `readSecret`（支持直传环境变量或 `*_FILE` 只读凭据读取）。

@@ -297,6 +297,33 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
       }),
     /extension must be a JSON object/,
   );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+        extension_point: "notification_channel",
+        plugin_id: "legacy.notification.feishu",
+        version: "1.0.0",
+        publisher: "Legacy Publisher",
+        license: "MIT",
+        protocol_version: "yoao-notification-channel/v1",
+        entrypoint: ["python", "-m", "plugin.server"],
+        capabilities: ["deliver", "verify_address"],
+        resource: { memory_mb: 128 },
+        extension: { channel_id: "feishu_dm" },
+      }),
+    /unsupported extension_point: notification_channel/,
+  );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        ...trainerManifest,
+        protocol_version: "yoao-notification-channel/v1",
+      }),
+    /requires protocol_version yoao-trainer\/v1/,
+  );
 });
 
 test("validateManifest accepts format_adapter stdio-v1 manifests and rejects legacy v1/v2", () => {
