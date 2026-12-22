@@ -12,11 +12,13 @@ from yoao_protocol_v2.routing import (
     ROUTE_STATUS_PATH,
 )
 
+from yoao_plugin_sdk.inference import runtime
 from yoao_plugin_sdk.inference.runtime.plugin_service import (
     install_plugin_service,
     is_loopback_host,
     load_plugin_token,
     plugin_lifecycle_options,
+    plugin_setup_fields,
 )
 
 _CLEAN_ENV_KEYS = (
@@ -253,6 +255,137 @@ def test_valid_token_file_keeps_health_public_and_enforces_same_token_everywhere
         )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_direct_setup_reports_only_artifact_identity_and_runtime_facts(device):
+    fields = runtime.direct_plugin_setup_fields(
+        "rapidocr", "0.1.0", {"engines": {"cap": 2}}, {"python": "3.11.13"},
+        device=device,
+    )
+    assert fields == {
+        "plugin_identity": {"plugin_id": "rapidocr", "version": "0.1.0"},
+        "pool_topology": {"engines": {"cap": 2}},
+        "runtime_info": {"device": device, "runtime_versions": {"python": "3.11.13"}},
+    }
+
+
+def test_direct_setup_rejects_missing_identity_or_unknown_device():
+    with pytest.raises(RuntimeError):
+        runtime.direct_plugin_setup_fields("", "0.1.0", {}, {}, device="cpu")
+    with pytest.raises(RuntimeError):
+        runtime.direct_plugin_setup_fields("rapidocr", " ", {}, {}, device="cpu")
+    with pytest.raises(ValueError):
+        runtime.direct_plugin_setup_fields("rapidocr", "0.1.0", {}, {}, device="cuda:0")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_managed_setup_keeps_registry_and_lifecycle_evidence(device):
+    registry = str(uuid4())
+    env = {
+        "YOAO_PLUGIN_ID": "rapidocr",
+        "YOAO_PLUGIN_VERSION": "0.1.0",
+        "YOAO_PLUGIN_REGISTRY_ID": registry,
+        "ROUTE_REGISTRY_ID": registry,
+        "YOAO_PLUGIN_DEVICE": device,
+    }
+    terminal = {"terminal_drain_endpoint": "/lifecycle/terminal-drain"}
+    if device == "cuda:0":
+        env["YOAO_PLUGIN_GPU_RESOURCE_ID"] = "node/GPU-123"
+        env["YOAO_PLUGIN_GPU_UUID"] = "GPU-123"
+        terminal = {"terminal_drain_signed_endpoint": "/lifecycle/terminal-drain-signed"}
+
+    fields = plugin_setup_fields({"engines": {"cap": 2}}, {"python": "3.11.13"}, environ=env)
+    assert fields == {
+        "plugin_identity": {"plugin_id": "rapidocr", "version": "0.1.0"},
+        "registry_id": registry,
+        "gpu_resource_id": env.get("YOAO_PLUGIN_GPU_RESOURCE_ID"),
+        "physical_gpu_uuid": env.get("YOAO_PLUGIN_GPU_UUID"),
+        "managed_model_compatibility": [],
+        "pool_topology": {"engines": {"cap": 2}},
+        "runtime_info": {
+            "device": "cpu" if device == "cpu" else "cuda",
+            "runtime_versions": {"python": "3.11.13"},
+        },
+        "terminal_lifecycle": terminal,
+    }
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        {"YOAO_PLUGIN_REGISTRY_ID": ""},
+        {"ROUTE_REGISTRY_ID": ""},
+        {"YOAO_PLUGIN_REGISTRY_ID": str(uuid4())},
+        {"ROUTE_REGISTRY_ID": str(uuid4())},
+        {"YOAO_PLUGIN_GPU_RESOURCE_ID": "node/GPU-123"},
+        {"YOAO_PLUGIN_REGISTRY_ID": str(uuid4()), "ROUTE_REGISTRY_ID": str(uuid4())},
+    ],
+)
+def test_partial_binding_cannot_select_unregistered_setup(binding):
+    with pytest.raises(RuntimeError):
+        plugin_setup_fields({}, {}, environ={"YOAO_PLUGIN_DEVICE": "cpu", **binding})
+
+
+def _assert_unbound(client: TestClient) -> None:
+    assert client.get(ROUTE_STATUS_PATH).status_code == 503
+    assert client.post(ROUTE_CONTROL_PATH, json={}).status_code == 503
+    assert client.post("/lifecycle/terminal-drain", json={}).status_code == 404
+    assert client.post("/lifecycle/terminal-drain-signed", json={}).status_code == 404
+
+
+def test_unregistered_supervised_uv_loopback_without_token_has_no_route_authority():
+    env = {
+        "YOAO_PLUGIN_HOST": "127.0.0.1",
+        "YOAO_PLUGIN_EXECUTION_MODE": "uv_venv",
+        "YOAO_PLUGIN_INSTALLATION_ID": str(uuid4()),
+        "YOAO_PLUGIN_DEVICE": "cpu",
+    }
+    assert plugin_setup_fields({}, {}, environ=env) == {}
+    with pytest.raises(RuntimeError):
+        install_plugin_service(_sample_app(), lambda: None, bind_host="0.0.0.0", environ=env)
+    app = _sample_app()
+    install_plugin_service(app, lambda: None, bind_host="127.0.0.1", environ=env)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/setup").status_code == 200
+        assert client.post("/predict").status_code == 200
+        _assert_unbound(client)
+
+
+def test_direct_boot_fence_tracks_current_lifecycle_before_native_work(tmp_path):
+    token = "f" * 48
+    token_file = tmp_path / "token"
+    token_file.write_text(token)
+    app = FastAPI()
+    predictions = []
+
+    @app.post("/predict")
+    def predict():
+        predictions.append("completed")
+        return predictions
+
+    current = None
+    install_plugin_service(
+        app, lambda: current, environ={"YOAO_PLUGIN_TOKEN_FILE": str(token_file)}
+    )
+    pool = runtime.ManagedLruPool(
+        1, runtime.BuildArtifact, str, lambda: None, device_of=lambda _: "cpu"
+    )
+    with TestClient(app) as client:
+        client.headers["X-YOAO-Direct-Boot-ID"] = "first"
+        assert client.post("/predict").status_code == 403
+        client.headers["Authorization"] = f"Bearer {token}"
+        assert client.post("/predict").status_code == 409
+        current = runtime.ManagedGpuLifecycle(pool, verify_keyring={}, boot_id="first")
+        assert client.post("/predict").json() == ["completed"]
+        current = runtime.ManagedGpuLifecycle(pool, verify_keyring={}, boot_id="second")
+        rejected = client.post("/predict")
+        assert rejected.status_code == 409
+        assert token not in rejected.text
+        assert predictions == ["completed"]
+        client.headers["X-YOAO-Direct-Boot-ID"] = "second"
+        assert client.post("/predict").json() == ["completed", "completed"]
+
+
 def test_standalone_token_file_protects_setup_predict_and_control(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -271,10 +404,15 @@ def test_standalone_token_file_protects_setup_predict_and_control(
         assert client.post("/predict").status_code in (401, 403)
         assert client.post("/control/ping").status_code in (401, 403)
 
-        headers = {"Authorization": f"Bearer {token}"}
-        assert client.get("/setup", headers=headers).status_code == 200
-        assert client.post("/predict", headers=headers).status_code == 200
-        assert client.post("/control/ping", headers=headers).status_code == 200
+        client.headers["Authorization"] = "Bearer wrong"
+        assert client.get("/setup").status_code in (401, 403)
+        assert client.post("/predict").status_code in (401, 403)
+
+        client.headers["Authorization"] = f"Bearer {token}"
+        assert client.get("/setup").status_code == 200
+        assert client.post("/predict").status_code == 200
+        assert client.post("/control/ping").status_code == 200
+        _assert_unbound(client)
 
 
 def test_legacy_auth_env_vars_are_not_honored(

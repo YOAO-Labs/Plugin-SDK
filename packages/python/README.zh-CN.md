@@ -27,6 +27,16 @@ YOAO 统一 Python 插件开发包（`requires-python >= 3.10`），覆盖全部
 
 `[inference-runtime]` 与 `[inference]` 依赖 [YOAO](https://github.com/YOAO-Labs/YOAO) 提供的 `yoao-sdk[protocol]`；其余 extra 均可独立使用，无需安装 `yoao-sdk`。`yoao-plugin-sdk` 不会锁定 PyTorch 或 TorchVision 版本。
 
+### 直连推理服务
+
+使用扁平目录结构时，将 `manifest.json` 打包到安装前缀下的 `share/<distribution_name>/manifest.json`。调用 `yoao_plugin_sdk.inference.runtime.plugin_manifest_identity(distribution_name, source_root=source_root)`，其中 `source_root` 是插件模块或包所在的目录。直接运行源码时，该目录包含 `pyproject.toml` 和 `manifest.json`。
+
+未绑定注册 ID 的服务将 `direct_plugin_setup_fields(**identity, pool_topology=pools, runtime_versions=versions, device=device)` 的返回值合并到 `/setup`。设备取值为 `cpu` 或 `cuda`。`/health` 必须报告相同的池拓扑。受管服务使用 `plugin_service.plugin_setup_fields`。受管配置出错时，不得改用直连字段。
+
+为 `/setup` 和 `/predict` 配置 `YOAO_PLUGIN_TOKEN_FILE`。仅由平台监督、具有安装 ID 且绑定回环地址的 `uv_venv` 服务可省略令牌文件。`/health` 允许匿名访问。
+
+要指定进程，请在请求中设置一次 `X-YOAO-Direct-Boot-ID`，值取自 `/health` 的 `residency.boot_id`。如果启动标识不匹配、请求头重复、生命周期尚未就绪或服务已绑定注册 ID，服务会在推理前返回 HTTP 409。该请求头不能替代鉴权。
+
 ### 性能采样
 
 `NvmlPerfHudCollector.sample_snapshot()` 返回 `PerfHudSample`。无法读取的字段为 `None`。`sample()` 和 `to_dict()` 默认省略这些字段，`to_dict(include_none=True)` 则保留。

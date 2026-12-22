@@ -27,6 +27,16 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 
 `[inference-runtime]` and `[inference]` depend on `yoao-sdk[protocol]` from [YOAO](https://github.com/YOAO-Labs/YOAO). All other extras work standalone without `yoao-sdk`. `yoao-plugin-sdk` never pins PyTorch or TorchVision.
 
+### Direct inference setup
+
+For a flat-layout plugin, package `manifest.json` at `share/<distribution_name>/manifest.json` in the installation prefix. Call `yoao_plugin_sdk.inference.runtime.plugin_manifest_identity(distribution_name, source_root=source_root)` with the directory that contains the plugin module or package. In a source checkout, this directory contains `pyproject.toml` and `manifest.json`.
+
+For an unregistered service, merge `direct_plugin_setup_fields(**identity, pool_topology=pools, runtime_versions=versions, device=device)` into `/setup`. Use `cpu` or `cuda`. Report the same pools in `/health`. For a managed service, use `plugin_service.plugin_setup_fields` instead. Never substitute direct fields after a configuration error.
+
+Keep `YOAO_PLUGIN_TOKEN_FILE` configured for `/setup` and `/predict`. Only supervised `uv_venv` services bound to loopback with an installation ID can omit it. `/health` is public.
+
+To target one process, send `X-YOAO-Direct-Boot-ID` once with the `residency.boot_id` from `/health`. A stale or repeated value, an unavailable lifecycle, or a registry binding returns HTTP 409 before inference. This header does not replace authentication.
+
 ### Performance samples
 
 `NvmlPerfHudCollector.sample_snapshot()` returns a `PerfHudSample`. A missing reading is `None`. `sample()` and `to_dict()` omit missing fields. Use `to_dict(include_none=True)` to keep them.

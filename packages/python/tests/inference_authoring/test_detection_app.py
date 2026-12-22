@@ -89,19 +89,76 @@ def test_detection_protocol_and_cleanup():
         assert provider.models[0].closed
 
 
-def test_reported_pool_topology_uses_configured_capacity():
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_unbound_setup_matches_health_without_managed_claims(device):
     app = create_detection_app(
         Provider(),
         DetectionConfig(
-            device="cpu",
+            device=device,
+            physical_gpu_uuid="GPU-123" if device != "cpu" else None,
+            allow_legacy_workloads=device != "cpu",
             catalog={"t": {}},
             default_model="t",
             pool_capacity=2,
+            plugin_identity={"plugin_id": "demo.detector", "version": "1.2"},
+            versions={"python": "3.11.13"},
+            runtime_info=lambda: {"precision": "fp32"},
         ),
     )
     with TestClient(app, headers={"Authorization": "Bearer " + TOKEN}) as client:
-        assert client.get("/setup").json()["pool_topology"] == {"models": {"cap": 2}}
-        assert client.get("/health").json()["pool_topology"] == {"models": {"cap": 2}}
+        setup = client.get("/setup").json()
+        health = client.get("/health").json()
+        assert setup["pool_topology"] == health["pool_topology"] == {"models": {"cap": 2}}
+        assert health["compute"]["configured_device"] == device
+        assert health["compute"]["cpu_fallback_supported"] is False
+        assert health["residency"]["boot_id"]
+        assert health["residency"].get("control_epoch") is None
+        assert setup["plugin_identity"] == {"plugin_id": "demo.detector", "version": "1.2"}
+        assert setup["runtime_info"] == {
+            "device": "cpu" if device == "cpu" else "cuda",
+            "runtime_versions": {"python": "3.11.13"},
+            "precision": "fp32",
+        }
+        assert not {
+            "registry_id", "physical_gpu_uuid", "gpu_resource_id",
+            "terminal_lifecycle", "managed_lifecycle",
+        }.intersection(setup)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_direct_boot_header_fences_supervised_loopback_before_loading(monkeypatch, bound):
+    from uuid import uuid4
+
+    monkeypatch.delenv("YOAO_PLUGIN_TOKEN_FILE")
+    monkeypatch.setenv("YOAO_PLUGIN_EXECUTION_MODE", "uv_venv")
+    monkeypatch.setenv("YOAO_PLUGIN_INSTALLATION_ID", str(uuid4()))
+    monkeypatch.setenv("YOAO_PLUGIN_HOST", "127.0.0.1")
+    provider = Provider()
+    config = DetectionConfig(
+        device="cpu", catalog={"t": {}}, default_model="t",
+        expected_registry_id=str(uuid4()) if bound else None,
+    )
+    app = create_detection_app(provider, config, bind_host="127.0.0.1")
+    with TestClient(app) as client:
+        boot = client.get("/health").json()["residency"]["boot_id"]
+        header = ("X-YOAO-Direct-Boot-ID", boot)
+        body = {"tasks": [{"id": 7, "file_path": image_url()}], "context": {}}
+        assert client.post("/predict", headers=[header, header], json=body).status_code == 409
+        assert not provider.models
+        response = client.post("/predict", headers=[header], json=body)
+        if bound:
+            assert response.status_code == 409
+            assert not provider.models
+        else:
+            assert response.status_code == 200
+            assert response.json()["results"][0]["task"] == 7
+
+
+def test_unbound_detection_cannot_ignore_explicit_registry(monkeypatch):
+    monkeypatch.setenv("YOAO_PLUGIN_REGISTRY_ID", "12345678-1234-4234-8234-123456789abc")
+    config = DetectionConfig(device="cpu", catalog={"t": {}}, default_model="t")
+    with pytest.raises(RuntimeError):
+        create_detection_app(Provider(), config)
 
 
 def test_class_filter_applies_to_emitted_detections():

@@ -70,6 +70,10 @@ from yoao_plugin_sdk.inference.runtime.perf_hud import (
     NvmlPerfHudCollector,
     PerfHudSample,
 )
+from yoao_plugin_sdk.inference.runtime.plugin_service import (
+    direct_plugin_setup_fields,
+    plugin_manifest_identity,
+)
 from yoao_plugin_sdk.inference.runtime.tracker_sessions import (
     MANAGER_TRANSITIONS,
     OWNED_CLEANUP_TRANSITIONS,
@@ -132,6 +136,7 @@ __all__ = [
     "build_managed_lifecycle_evidence",
     "deployment_verified_flag",
     "device_state",
+    "direct_plugin_setup_fields",
     "effective_device",
     "effective_device_value",
     "exercise_lifecycle_fault_matrix",
@@ -141,6 +146,7 @@ __all__ = [
     "is_device_error",
     "latch_cpu",
     "physical_gpu_identity",
+    "plugin_manifest_identity",
     "require_gpu_device",
     "reset_device_state",
     "run_blocking_until_complete",

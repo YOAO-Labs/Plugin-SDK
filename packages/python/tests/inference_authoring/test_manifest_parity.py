@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from yoao_inference_contract import plugin as platform_plugin
 from yoao_plugin_sdk import manifest as sdk_manifest
+from yoao_plugin_sdk.inference import runtime
 from yoao_plugin_sdk.inference.authoring.manifest import load_manifest
 from yoao_task_contract import Task
 
@@ -139,9 +140,9 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
     }
 
 
-def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(tmp_path: Path) -> None:
-    artifact = f"registry.example/yolo@sha256:{DIGEST_B}"
-    layered_direct = {
+@pytest.fixture
+def layered_direct():
+    return {
         "manifest_schema": sdk_manifest.EXTENSION_MANIFEST_SCHEMA,
         "extension_point": "inference",
         "plugin_id": "demo.ocr",
@@ -170,6 +171,50 @@ def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(t
             ],
         },
     }
+
+
+def test_manifest_identity_uses_only_the_running_distribution(tmp_path, monkeypatch, layered_direct):
+    site = tmp_path / "site-packages"
+    info = site / "demo_ocr-2.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Name: demo-ocr\nVersion: 2.0\n")
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\n")
+    packaged = tmp_path / "share" / "demo-ocr" / "manifest.json"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(json.dumps(layered_direct))
+    record = info / "RECORD"
+    record.write_text("../share/demo-ocr/manifest.json,,\n")
+    monkeypatch.syspath_prepend(str(site))
+
+    assert runtime.plugin_manifest_identity("demo-ocr", source_root=site) == {
+        "plugin_id": "demo.ocr", "version": "1.0.0",
+    }
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text('[project]\nname = "demo-ocr"\n')
+    (source / "manifest.json").write_text(json.dumps({**layered_direct, "version": "1.1.0"}))
+    assert runtime.plugin_manifest_identity("demo-ocr", source_root=source) == {
+        "plugin_id": "demo.ocr", "version": "1.1.0",
+    }
+
+    packaged.write_text(json.dumps({**layered_direct, "version": ""}))
+    with pytest.raises(ValueError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+    (site / "pyproject.toml").write_text('[project]\nname = "unrelated"\n')
+    (site / "manifest.json").write_text(json.dumps(layered_direct))
+    packaged.unlink()
+    with pytest.raises(FileNotFoundError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+    packaged.write_text(json.dumps(layered_direct))
+    record.write_text("demo_ocr.py,,\n")
+    with pytest.raises(FileNotFoundError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+
+
+def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(
+    tmp_path: Path, layered_direct
+) -> None:
+    artifact = f"registry.example/yolo@sha256:{DIGEST_B}"
     v1_file = tmp_path / "manifest.json"
     v1_file.write_text(json.dumps(layered_direct), encoding="utf-8")
     loaded_v1 = load_manifest(v1_file)
