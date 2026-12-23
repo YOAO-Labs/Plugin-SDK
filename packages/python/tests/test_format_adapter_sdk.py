@@ -685,3 +685,39 @@ def test_format_adapter_manifest_js_python_parity(tmp_path: Path) -> None:
         assert (js_proc.returncode == 0) is expected_valid, (
             f"JS mismatch on {name}: {js_proc.stderr}"
         )
+
+
+def test_parse_ndjson_stdout_preserves_unicode_line_separators() -> None:
+    from yoao_plugin_sdk.format_adapter.check import _parse_ndjson_stdout
+
+    payload = json.dumps(
+        {"type": "file", "path": "a.txt", "encoding": "utf-8", "content": "a\u2028b\u2029c"},
+        ensure_ascii=False,
+    ) + "\n"
+    records = _parse_ndjson_stdout(payload)
+    assert records == [
+        {"type": "file", "path": "a.txt", "encoding": "utf-8", "content": "a\u2028b\u2029c"}
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group cleanup")
+def test_check_timeout_kills_surviving_grandchild_holding_pipes(tmp_path: Path) -> None:
+    import time
+
+    from yoao_plugin_sdk.format_adapter.check import _run_stdio_subprocess
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _run_stdio_subprocess(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])",
+            ],
+            cwd=tmp_path,
+            env=dict(os.environ),
+            stdin_records=[{"type": "end"}],
+            timeout_seconds=0.15,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f"timed out subprocess hung on grandchild pipe ({elapsed:.2f}s)"

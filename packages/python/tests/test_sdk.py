@@ -1334,3 +1334,89 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
         trainer_entrypoint_digest([])
     with pytest.raises(ValueError, match="non-empty sequence"):
         trainer_entrypoint_digest("yoao-trainer-ultralytics")
+
+
+def test_weight_plan_manifest_validates_without_inference_contract(monkeypatch) -> None:
+    import builtins
+    import hashlib
+
+    real_import = builtins.__import__
+
+    def _block_inference_contract(name, *args, **kwargs):
+        if name == "yoao_inference_contract" or name.startswith("yoao_inference_contract."):
+            raise ModuleNotFoundError("blocked yoao_inference_contract")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_inference_contract)
+
+    plan = {
+        "weights": [
+            {
+                "id": "demo-v1",
+                "path": "models/demo.onnx",
+                "sha256": DIGEST_A,
+                "size_bytes": 128,
+                "license": "MIT",
+                "auth_scope": "public",
+                "redistributable": True,
+                "source_url": "https://example.com/demo.onnx",
+            }
+        ],
+        "selections": [
+            {
+                "model_id": "demo",
+                "variants": {"size": "s"},
+                "asset_free": False,
+                "assets": [
+                    {
+                        "path": "models/demo.onnx",
+                        "sha256": DIGEST_A,
+                        "size_bytes": 128,
+                    }
+                ],
+            }
+        ],
+    }
+    digest = hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    doc = {
+        "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+        "extension_point": "inference",
+        "plugin_id": "demo.uv.weight-plan",
+        "version": "1.0.0",
+        "display_name": "Demo Weight Plan",
+        "publisher": "Demo",
+        "license": "MIT",
+        "protocol_version": INFERENCE_PROTOCOL_VERSION,
+        "capabilities": ["inference"],
+        "entrypoint": ["demo-infer"],
+        "extension": {
+            "execution_mode": "uv_venv",
+            "lockfile_sha256": DIGEST_C,
+            "asset_manifest_sha256": digest,
+            "weight_plan": plan,
+            "pools": {"default": {"cap": 1}},
+            "compute": {"device": "cpu"},
+            "models": [
+                {
+                    "id": "demo",
+                    "task": "detect",
+                    "is_interactive": False,
+                    "supported_prompts": ["none"],
+                    "supported_inputs": ["full_image"],
+                    "supported_geometric_outputs": ["bbox"],
+                }
+            ],
+        },
+    }
+    parsed = ExtensionManifestV1.model_validate(doc)
+    assert parsed.plugin_id == "demo.uv.weight-plan"
+
+    with pytest.raises(ValidationError, match="matching uv asset manifest digest"):
+        ExtensionManifestV1.model_validate(
+            {
+                **doc,
+                "extension": {**doc["extension"], "asset_manifest_sha256": DIGEST_B},
+            }
+        )

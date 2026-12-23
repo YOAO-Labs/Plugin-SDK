@@ -99,17 +99,19 @@ def _build_subprocess_env(
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
     if os.name != "nt":
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-            return
         except ProcessLookupError:
-            return
-        except PermissionError:
             pass
-    proc.kill()
+        except PermissionError:
+            if proc.poll() is None:
+                proc.kill()
+        if proc.poll() is None:
+            proc.kill()
+        return
+    if proc.poll() is None:
+        proc.kill()
 
 
 def _run_stdio_subprocess(
@@ -140,7 +142,14 @@ def _run_stdio_subprocess(
         stdout_text, stderr_text = proc.communicate(stdin_payload, timeout=timeout_seconds)
     except subprocess.TimeoutExpired as exc:
         _kill_process_tree(proc)
-        proc.communicate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            proc.wait(timeout=5)
         raise TimeoutError(
             f"format adapter process timed out after {timeout_seconds:.1f}s"
         ) from exc
@@ -150,15 +159,17 @@ def _run_stdio_subprocess(
 def _parse_ndjson_stdout(stdout_text: str) -> list[dict[str, Any]]:
     if not stdout_text:
         raise ValueError("stdout produced no NDJSON records")
+    parts = stdout_text.split("\n")
+    if parts[-1] != "":
+        raise ValueError(f"stdout line {len(parts)} is missing trailing newline")
     records: list[dict[str, Any]] = []
-    for line_no, raw_line in enumerate(stdout_text.splitlines(keepends=True), start=1):
-        if not raw_line.endswith("\n"):
-            raise ValueError(f"stdout line {line_no} is missing trailing newline")
-        if len(raw_line.encode("utf-8")) > MAX_STDIO_RECORD_BYTES:
+    for line_no, raw_line in enumerate(parts[:-1], start=1):
+        line_bytes = len(raw_line.encode("utf-8")) + 1
+        if line_bytes > MAX_STDIO_RECORD_BYTES:
             raise ValueError(
                 f"stdout line {line_no} exceeds {MAX_STDIO_RECORD_BYTES} bytes"
             )
-        content = raw_line.rstrip("\r\n")
+        content = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if not content:
             raise ValueError(f"stdout line {line_no} is blank (protocol corruption)")
         try:

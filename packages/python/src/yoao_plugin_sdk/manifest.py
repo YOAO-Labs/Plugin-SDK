@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -577,6 +578,107 @@ class FormatAdapterExtensionStdioV1(BaseModel):
         return self
 
 
+class _WeightPlanAssetV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(gt=0, strict=True)
+    path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _canonical_path(self) -> _WeightPlanAssetV1:
+        path = PurePosixPath(self.path)
+        if (
+            "\\" in self.path
+            or "\x00" in self.path
+            or path.is_absolute()
+            or any(part in {"", ".", ".."} for part in self.path.split("/"))
+            or str(path) != self.path
+        ):
+            raise ValueError("asset path must be canonical and data-directory relative")
+        return self
+
+
+class _WeightPlanEntryV1(_WeightPlanAssetV1):
+    id: StrictStr = Field(min_length=1, max_length=256)
+    license: StrictStr = Field(min_length=1, max_length=128)
+    auth_scope: StrictStr = Field(min_length=1, max_length=128)
+    redistributable: StrictBool
+    license_terms: StrictStr | None = Field(default=None, max_length=2048)
+    source_url: StrictStr = Field(min_length=1, max_length=2048)
+    acquisition_instructions: StrictStr | None = Field(default=None, max_length=2048)
+
+    def as_asset(self) -> _WeightPlanAssetV1:
+        return _WeightPlanAssetV1(
+            path=self.path, size_bytes=self.size_bytes, sha256=self.sha256
+        )
+
+
+class _WeightPlanSelectionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_id: StrictStr = Field(min_length=1, max_length=128)
+    variants: dict[StrictStr, StrictStr]
+    asset_free: StrictBool
+    assets: list[_WeightPlanAssetV1]
+
+    @model_validator(mode="after")
+    def _validate_selection(self) -> _WeightPlanSelectionV1:
+        strings = [self.model_id, *self.variants.keys(), *self.variants.values()]
+        if any(not item or item.strip() != item for item in strings):
+            raise ValueError("model and variant strings must be canonical")
+        if self.asset_free != (not self.assets):
+            raise ValueError(
+                "asset-free selection must contain no assets and vice versa"
+            )
+        if len({item.path for item in self.assets}) != len(self.assets):
+            raise ValueError("duplicate asset path")
+        return self
+
+
+class _WeightPlanV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    weights: list[_WeightPlanEntryV1] = Field(min_length=1, max_length=512)
+    selections: list[_WeightPlanSelectionV1] = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _validate_inventory(self) -> _WeightPlanV1:
+        inventory = {w.path: w.as_asset() for w in self.weights}
+        if len(inventory) != len(self.weights) or len(
+            {w.id for w in self.weights}
+        ) != len(self.weights):
+            raise ValueError("duplicate weight path or id")
+        for weight in self.weights:
+            if not weight.path.startswith("models/"):
+                raise ValueError("weights must reside under models/")
+        keys = [
+            (item.model_id, tuple(sorted(item.variants.items())))
+            for item in self.selections
+        ]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate model selection")
+        referenced: set[str] = set()
+        for selection in self.selections:
+            if selection.asset_free:
+                raise ValueError("weight plan selections must reference weights")
+            for asset in selection.assets:
+                if inventory.get(asset.path) != asset:
+                    raise ValueError("selection does not match pinned weight")
+                referenced.add(asset.path)
+        if referenced != inventory.keys():
+            raise ValueError("unreferenced weight")
+        return self
+
+    def asset_manifest_sha256(self) -> str:
+        canonical = json.dumps(
+            self.model_dump(mode="json", exclude_none=True),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        return hashlib.sha256(canonical).hexdigest()
+
+
 class ExtensionManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -694,20 +796,17 @@ class ExtensionManifestV1(BaseModel):
             if "inference" not in self.capabilities:
                 raise ValueError("inference manifest must include 'inference' capability")
             if "weight_plan" in self.extension:
-                from yoao_inference_contract.plugin_assets import PluginWeightPlan
-
                 extension = dict(self.extension)
-                plan = PluginWeightPlan.model_validate(extension.pop("weight_plan"))
+                plan = _WeightPlanV1.model_validate(extension.pop("weight_plan"))
                 parsed_ext = InferenceExtensionV1.model_validate(extension)
-                descriptor = plan.descriptor(self.plugin_id, self.version)
                 if (
                     parsed_ext.execution_mode != "uv_venv"
-                    or parsed_ext.asset_manifest_sha256 != descriptor.asset_manifest_sha256
+                    or parsed_ext.asset_manifest_sha256 != plan.asset_manifest_sha256()
                 ):
                     raise ValueError("weight plan requires a matching uv asset manifest digest")
                 if "weights" in extension:
                     raise ValueError("weight_plan and weights cannot both be declared")
-                if {selection.model_id for selection in descriptor.selections} != {
+                if {selection.model_id for selection in plan.selections} != {
                     model.id for model in parsed_ext.models
                 }:
                     raise ValueError("weight plan does not cover the declared models")
