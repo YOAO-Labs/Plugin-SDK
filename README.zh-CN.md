@@ -79,6 +79,10 @@ node packages/js/src/cli.mjs validate ./my-trainer-plugin/manifest.json
 | [YOAO-Plugins](https://github.com/YOAO-Labs/YOAO-Plugins) | YOAO-Labs 维护的官方插件实现 |
 | [YOAO-Docs](https://github.com/YOAO-Labs/YOAO-Docs) | 官方文档站，包含用户指南、插件开发文档、API 参考与部署指南 |
 
+## 发布配对 SDK 制品
+
+在 **Actions → SDK release publish**（`workflow_dispatch`）填写 `yoao_ref`（及可选的 `plugin_sdk_ref` / `tag_name`）。默认不勾选 `publish_release` 时，工作流仅在仓外构建并验证配对的 `yoao-sdk` / `yoao-plugin-sdk` wheel、`manifest.json`、`SHA256SUMS` 与 `@yoao/plugin-sdk` `.tgz` 包；勾选 `publish_release=true` 后自动创建 GitHub Release、匿名回读校验全部附件字节一致，并在 Summary 输出 `manifest.json` 链接与 SHA-256 摘要。
+
 ## 许可证
 
 本仓库第一方 SDK 源码采用 [MIT License](LICENSE)。第三方依赖与插件模型资产保留各自原有的许可证与条款。

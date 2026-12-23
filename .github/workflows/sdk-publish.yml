@@ -1,0 +1,219 @@
+name: SDK release publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      yoao_ref:
+        description: "YOAO-Labs/YOAO git ref or commit SHA for yoao-sdk"
+        required: true
+        default: "dev"
+        type: string
+      plugin_sdk_ref:
+        description: "Plugin-SDK git ref or commit SHA (blank uses workflow ref)"
+        required: false
+        default: ""
+        type: string
+      tag_name:
+        description: "Release tag (blank defaults to inference-sdk-<12-char-sha>)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Create GitHub Release (unchecked builds and verifies only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build and verify SDK pair
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      yoao-sha: ${{ steps.meta.outputs.yoao-sha }}
+      sdk-sha: ${{ steps.meta.outputs.sdk-sha }}
+      tag-name: ${{ steps.meta.outputs.tag-name }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+    steps:
+      - name: Checkout Plugin-SDK
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.plugin_sdk_ref || github.ref_name }}
+          fetch-depth: 0
+          path: _sources/Plugin-SDK
+
+      - name: Checkout YOAO
+        uses: actions/checkout@v4
+        with:
+          repository: YOAO-Labs/YOAO
+          ref: ${{ inputs.yoao_ref }}
+          fetch-depth: 0
+          path: _sources/YOAO
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.29"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Resolve exact source commits and release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          yoao_sha=$(git -C _sources/YOAO rev-parse --verify HEAD^{commit})
+          sdk_sha=$(git -C _sources/Plugin-SDK rev-parse --verify HEAD^{commit})
+          tag="${INPUT_TAG:-inference-sdk-${sdk_sha:0:12}}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release tag: $tag"
+            exit 1
+          fi
+          echo "yoao-sha=$yoao_sha" >> "$GITHUB_OUTPUT"
+          echo "sdk-sha=$sdk_sha" >> "$GITHUB_OUTPUT"
+          echo "tag-name=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build paired Python wheels and JS tarball
+        id: build
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sdk-release"
+          uv run --no-project --python 3.11 --script _sources/Plugin-SDK/scripts/build-inference-wheels.py \
+            --platform _sources/YOAO \
+            --platform-revision "${{ steps.meta.outputs.yoao-sha }}" \
+            --revision "${{ steps.meta.outputs.sdk-sha }}" \
+            --output "$out"
+          (cd _sources/Plugin-SDK/packages/js && npm pack --pack-destination "$out")
+          (cd "$out" && sha256sum manifest.json *.whl *.tgz | sort -k2 > SHA256SUMS)
+          manifest_sha=$(sha256sum "$out/manifest.json" | awk '{print $1}')
+          echo "manifest-sha256=$manifest_sha" >> "$GITHUB_OUTPUT"
+          cat "$out/SHA256SUMS"
+
+      - name: Verify Python wheels and JS tarball outside checkout
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sdk-release"
+          (cd "$out" && sha256sum --strict -c SHA256SUMS)
+
+          python -m venv "$RUNNER_TEMP/verify-venv"
+          yoao_whl=("$out"/yoao_sdk-*.whl)
+          plugin_whl=("$out"/yoao_plugin_sdk-*.whl)
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --quiet \
+            "${yoao_whl[0]}[protocol]" \
+            "${plugin_whl[0]}[inference,mask,qualification,dev]"
+          "$RUNNER_TEMP/verify-venv/bin/yoao-plugin" version
+          "$RUNNER_TEMP/verify-venv/bin/python" -I -c '
+          from yoao_plugin_sdk.inference.runtime.plugin_service import install_plugin_boundary
+          from yoao_plugin_sdk.inference.mask_utils import mask_to_polygon
+          from yoao_inference_contract.plugin import parse_inference_manifest
+          import numpy as np
+          assert mask_to_polygon(np.zeros((8, 8), dtype=np.uint8)) == []
+          '
+          "$RUNNER_TEMP/verify-venv/bin/pytest" --import-mode=importlib -q \
+            _sources/Plugin-SDK/packages/python/tests \
+            _sources/Plugin-SDK/scripts/test_fetch_contracts.py
+
+          mkdir -p "$RUNNER_TEMP/js-verify"
+          tar -xzf "$out"/yoao-plugin-sdk-*.tgz -C "$RUNNER_TEMP/js-verify"
+          node --input-type=module -e "
+            import * as sdk from '$RUNNER_TEMP/js-verify/package/src/index.mjs';
+            if (typeof sdk.validateManifest !== 'function') throw new Error('missing validateManifest');
+          "
+          node --test _sources/Plugin-SDK/packages/js/test/sdk.test.mjs
+
+      - name: Write build summary
+        run: |
+          {
+            echo "## SDK Release Bundle (${{ steps.meta.outputs.tag-name }})"
+            echo ""
+            echo "- YOAO revision: \`${{ steps.meta.outputs.yoao-sha }}\`"
+            echo "- Plugin-SDK revision: \`${{ steps.meta.outputs.sdk-sha }}\`"
+            echo "- \`manifest.json\` SHA-256: \`${{ steps.build.outputs.manifest-sha256 }}\`"
+            echo "- Publish release: \`${{ inputs.publish_release }}\`"
+            echo ""
+            echo '```text'
+            cat "$RUNNER_TEMP/sdk-release/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release-${{ steps.meta.outputs.tag-name }}
+          path: ${{ runner.temp }}/sdk-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    if: inputs.publish_release && github.repository == 'YOAO-Labs/Plugin-SDK'
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: sdk-release-publish
+      cancel-in-progress: false
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-release-${{ needs.build-and-verify.outputs.tag-name }}
+          path: ${{ runner.temp }}/sdk-release
+
+      - name: Create GitHub Release and verify public readback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-and-verify.outputs.tag-name }}
+          YOAO_SHA: ${{ needs.build-and-verify.outputs.yoao-sha }}
+          SDK_SHA: ${{ needs.build-and-verify.outputs.sdk-sha }}
+          MANIFEST_SHA: ${{ needs.build-and-verify.outputs.manifest-sha256 }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk-release"
+          sha256sum --strict -c SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refuse to overwrite immutable release."
+            exit 1
+          fi
+          flags=(--repo "$GITHUB_REPOSITORY" --target "$SDK_SHA")
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            flags+=(--prerelease --title "Inference SDK pair ${SDK_SHA:0:12} (pre-release)")
+          else
+            flags+=(--latest --title "Inference SDK pair ${SDK_SHA:0:12}")
+          fi
+          gh release create "$TAG" "${flags[@]}" \
+            --notes "Paired SDK release from YOAO \`$YOAO_SHA\` and Plugin-SDK \`$SDK_SHA\`. Manifest SHA-256: \`$MANIFEST_SHA\`." \
+            manifest.json SHA256SUMS *.whl *.tgz
+
+          mkdir -p "$RUNNER_TEMP/readback"
+          for asset in manifest.json SHA256SUMS *.whl *.tgz; do
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 --retry-all-errors \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset" \
+              --output "$RUNNER_TEMP/readback/$asset"
+            cmp "$asset" "$RUNNER_TEMP/readback/$asset"
+          done
+
+          {
+            echo "## Published Release: $TAG"
+            echo ""
+            echo "- Release URL: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo "- \`YOAO_INFERENCE_MANIFEST\`: \`https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/manifest.json\`"
+            echo "- \`CONTRACT_MANIFEST_SHA256\`: \`$MANIFEST_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -79,6 +79,10 @@ For exports and CLI usage, see [`packages/js/README.md`](packages/js/README.md).
 | [YOAO-Plugins](https://github.com/YOAO-Labs/YOAO-Plugins) | Official plugin implementations maintained by YOAO-Labs |
 | [YOAO-Docs](https://github.com/YOAO-Labs/YOAO-Docs) | Official user guides, plugin development documentation, API references, and deployment guides |
 
+## Publishing paired SDK releases
+
+Run **Actions → SDK release publish** (`workflow_dispatch`) with `yoao_ref` (and optional `plugin_sdk_ref` / `tag_name`). Leaving `publish_release` unchecked builds and verifies the paired `yoao-sdk` and `yoao-plugin-sdk` wheels, `manifest.json`, `SHA256SUMS`, and `@yoao/plugin-sdk` tarball outside the checkout without creating a release. Setting `publish_release=true` creates the GitHub Release, verifies anonymous download readback byte-for-byte, and prints the `manifest.json` URL and SHA-256 in the workflow summary.
+
 ## License
 
 First-party SDK source in this repository is licensed under the [MIT License](LICENSE). Third-party dependencies and plugin model assets retain their own licenses and terms.
