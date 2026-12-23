@@ -1,0 +1,52 @@
+name: Docs sync dispatch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/python/pyproject.toml"
+      - "packages/python/src/yoao_plugin_sdk/_version.py"
+      - "packages/python/src/yoao_plugin_sdk/cli.py"
+      - "packages/python/README*.md"
+      - "packages/js/package.json"
+      - "packages/js/src/index.mjs"
+      - "packages/js/src/index.d.ts"
+      - "packages/js/README*.md"
+      - "README*.md"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref passed to YOAO-Labs/YOAO-Docs"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    name: Docs sync trigger
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate sync token
+        env:
+          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+        run: |
+          if [ -z "$DOCS_SYNC_TOKEN" ]; then
+            echo "::error::DOCS_SYNC_TOKEN secret is not configured in YOAO-Labs/Plugin-SDK."
+            exit 1
+          fi
+
+      - name: Dispatch sync event to YOAO-Docs
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+          SOURCE_REF: ${{ inputs.ref || github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          gh api \
+            --method POST \
+            repos/YOAO-Labs/YOAO-Docs/dispatches \
+            -f event_type=plugin-sdk-docs-sync \
+            -f "client_payload[ref]=${SOURCE_REF}" \
+            -f "client_payload[sha]=${SOURCE_SHA}"
