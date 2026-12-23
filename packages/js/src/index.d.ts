@@ -1,6 +1,7 @@
 export const EXTENSION_MANIFEST_SCHEMA: "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION: "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION: "2.0";
+export const FORMAT_ADAPTER_PROTOCOL_VERSION: "yoao-format-adapter/stdio-v1";
 export const INFERENCE_EXECUTION_MODES: readonly ["container", "direct", "uv_venv"];
 export const TARGET_OS_VALUES: readonly ["linux", "darwin", "windows"];
 export const TARGET_ARCH_VALUES: readonly ["amd64", "arm64"];
@@ -48,7 +49,6 @@ export const PREVIEW_MAX_OUTPUT_BYTES: number;
 
 export type ExtensionPoint =
   | "inference"
-  | "notification_channel"
   | "format_adapter"
   | "trainer"
   | "theme";
@@ -136,8 +136,6 @@ export interface CatalogTargetArtifactV1 {
 
 export interface CatalogArtifactsManifestV1 {
   schema_version?: 1;
-  plugin_id: string;
-  version: string;
   python_version?: string | null;
   lockfile?: string | null;
   lockfile_sha256?: string | null;
@@ -149,7 +147,7 @@ export interface CatalogArtifactsManifestV1 {
 }
 
 export interface InferenceExtensionV1 {
-  execution_mode?: InferenceExecutionMode;
+  execution_mode: InferenceExecutionMode;
   models: InferenceModelCapabilityV1[];
   pools: Record<string, InferencePoolTopologyV1>;
   compute: InferenceComputeV1;
@@ -162,12 +160,50 @@ export interface InferenceExtensionV1 {
   lockfile_sha256?: string | null;
   target_artifacts?: CatalogTargetArtifactV1[];
   weights?: CatalogWeightAssetV1[];
+  weight_plan?: {
+    weights: Array<CatalogWeightAssetV1 & {
+      sha256: string;
+      size_bytes: number;
+      license: string;
+      auth_scope: string;
+      redistributable: boolean;
+      source_url: string;
+    }>;
+    selections: Array<{
+      model_id: string;
+      variants: Record<string, string>;
+      asset_free: false;
+      assets: Array<{ path: string; size_bytes: number; sha256: string }>;
+    }>;
+  };
 }
 
 export type TrainerCapability = "train" | "evaluate" | "preview" | "export_weights";
-export type NotificationChannelCapability = "deliver" | "verify_address";
 export type FormatAdapterCapability = "import" | "export";
+export type FormatAdapterMediaType = "image" | "video" | "lidar";
 export type ThemeCapability = "light" | "dark" | "theme.light" | "theme.dark" | "wcag-aa";
+
+export interface FormatAdapterImportSpecV1 {
+  accept?: string[];
+  options?: Record<string, unknown>;
+}
+
+export interface FormatAdapterExportSpecV1 {
+  options?: Record<string, unknown>;
+  includes_media?: boolean;
+}
+
+export interface FormatAdapterExtensionStdioV1 {
+  format_id: string;
+  adapter_version: string;
+  manifest_version?: string;
+  group?: string | null;
+  group_label?: string | null;
+  group_description?: string | null;
+  media_types: FormatAdapterMediaType[];
+  import?: FormatAdapterImportSpecV1 | null;
+  export?: FormatAdapterExportSpecV1 | null;
+}
 
 export interface ExtensionManifestBaseV1 {
   manifest_schema: "yoao-extension-manifest/v1";
@@ -200,22 +236,14 @@ export interface TrainerExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension?: Record<string, unknown>;
 }
 
-export interface NotificationChannelExtensionManifestV1 extends ExtensionManifestBaseV1 {
-  extension_point: "notification_channel";
-  protocol_version: "yoao-notification-channel/v1";
-  capabilities: NotificationChannelCapability[];
-  entrypoint: string[];
-  resource: { memory_mb: number };
-  extension?: Record<string, unknown>;
-}
-
 export interface FormatAdapterExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension_point: "format_adapter";
-  protocol_version: "yoao-format-adapter/v1" | "yoao-format-adapter/v2";
+  protocol_version: "yoao-format-adapter/stdio-v1";
   capabilities: FormatAdapterCapability[];
   entrypoint: string[];
-  resource: { memory_mb: number };
-  extension?: Record<string, unknown>;
+  resource?: { memory_mb: number } | null;
+  artifact?: null;
+  extension: FormatAdapterExtensionStdioV1;
 }
 
 export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
@@ -224,13 +252,13 @@ export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
   capabilities: ThemeCapability[];
   entrypoint?: string[] | null;
   resource?: { memory_mb: number } | null;
+  artifact?: null;
   extension?: Record<string, unknown>;
 }
 
 export type ExtensionManifestV1 =
   | InferenceExtensionManifestV1
   | TrainerExtensionManifestV1
-  | NotificationChannelExtensionManifestV1
   | FormatAdapterExtensionManifestV1
   | ThemeExtensionManifestV1;
 

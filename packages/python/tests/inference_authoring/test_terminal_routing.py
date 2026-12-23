@@ -9,14 +9,11 @@ from yoao_plugin_sdk.inference.authoring import DetectionConfig, create_detectio
 from .test_detection_app import Provider, TOKEN
 
 
-ROUTE_TOKEN = "route-control-secret-" + "x" * 32
-
-
-def bind_route(client, registry):
+def bind_route(client, registry, token):
     command = {"schema": ROUTE_CONTROL_PROTOCOL, "command_id": str(uuid4()),
                "registry_id": registry, "authority_epoch": str(uuid4()), "retired_epoch": None,
                "challenge": "a" * 64, "action": "drain", "signing_key": None}
-    headers = {"Authorization": "Bearer " + ROUTE_TOKEN}
+    headers = {"Authorization": "Bearer " + token}
     response = client.post(ROUTE_CONTROL_PATH, headers=headers, json=command)
     assert response.status_code == 200
     assert response.json()["phase"] == "drained"
@@ -27,24 +24,24 @@ def bind_route(client, registry):
     assert response.json()["phase"] == "bound"
 
 
-def test_cpu_terminal_path_bypasses_only_routing_not_bearer(monkeypatch):
-    monkeypatch.setenv("ROUTE_CONTROL_TOKEN", ROUTE_TOKEN)
-    monkeypatch.delenv("AAP_ROUTE_CONTROL_TOKEN", raising=False)
+def test_cpu_terminal_path_bypasses_only_routing_not_bearer(tmp_path, monkeypatch):
+    token_file = tmp_path / "token"
+    token_file.write_text(TOKEN, encoding="utf-8")
+    monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", str(token_file))
     registry = str(uuid4())
-    config = DetectionConfig(token=TOKEN, device="cpu", catalog={"t": {}}, default_model="t", expected_registry_id=registry)
+    monkeypatch.setenv("ROUTE_REGISTRY_ID", registry)
+    config = DetectionConfig( device="cpu", catalog={"t": {}}, default_model="t", expected_registry_id=registry)
     with TestClient(create_detection_app(Provider(), config)) as client:
-        bind_route(client, registry)
-        # Retired control entry points are not aliases: both fall through to
-        # normal route admission instead of acting as management endpoints.
+        bind_route(client, registry, TOKEN)
         legacy_control = client.post(
             "/v1/aap-routing/control",
-            headers={"Authorization": "Bearer " + ROUTE_TOKEN},
+            headers={"Authorization": "Bearer " + TOKEN},
             json={},
         )
         assert legacy_control.status_code in (401, 503)
         legacy_status = client.get(
             "/v1/aap-routing/status",
-            headers={"Authorization": "Bearer " + ROUTE_TOKEN},
+            headers={"Authorization": "Bearer " + TOKEN},
         )
         assert legacy_status.status_code in (401, 503)
         boot = client.get("/health").json()["residency"]["boot_id"]
@@ -52,22 +49,23 @@ def test_cpu_terminal_path_bypasses_only_routing_not_bearer(monkeypatch):
         wrong = client.post("/lifecycle/terminal-drain", headers={"Authorization": "Bearer " + "z" * 32}, json=body)
         assert wrong.status_code in (401, 403)
         near = client.post("/lifecycle/terminal-drain-extra", headers={"Authorization": "Bearer " + TOKEN}, json=body)
-        assert near.status_code in (401, 503)  # route admission rejected, not a 404 bypass
+        assert near.status_code in (401, 503)
         stopped = client.post("/lifecycle/terminal-drain", headers={"Authorization": "Bearer " + TOKEN}, json=body)
         assert stopped.status_code == 200
         assert stopped.json()["unloaded"] is True
         assert stopped.json()["registry_id"] == registry
 
 
-def test_gpu_terminal_path_requires_bearer_and_gpu_signature_with_routing_bound(monkeypatch):
+def test_gpu_terminal_path_requires_bearer_and_gpu_signature_with_routing_bound(tmp_path, monkeypatch):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    monkeypatch.setenv("ROUTE_CONTROL_TOKEN", ROUTE_TOKEN)
-    monkeypatch.delenv("AAP_ROUTE_CONTROL_TOKEN", raising=False)
+    token_file = tmp_path / "token"
+    token_file.write_text(TOKEN, encoding="utf-8")
+    monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", str(token_file))
     registry = str(uuid4())
+    monkeypatch.setenv("ROUTE_REGISTRY_ID", registry)
     key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},
@@ -77,7 +75,7 @@ def test_gpu_terminal_path_requires_bearer_and_gpu_signature_with_routing_bound(
         verify_keyring={"local": key.public_key()},
     )
     with TestClient(create_detection_app(Provider(), config)) as client:
-        bind_route(client, registry)
+        bind_route(client, registry, TOKEN)
         path = "/lifecycle/terminal-drain-signed"
         body = {"generation": "1"}
         wrong = client.post(path, headers={"Authorization": "Bearer " + "z" * 32}, json=body)

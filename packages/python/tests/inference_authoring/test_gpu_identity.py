@@ -19,7 +19,6 @@ def test_absent_historical_runtime_is_not_upgraded_to_cuda():
     registry, resource = str(uuid4()), "local/GPU-123"
     key = Ed25519PrivateKey.generate()
     config = DetectionConfig(
-        token=TOKEN,
         device="cuda:0",
         physical_gpu_uuid="GPU-123",
         catalog={"t": {}},

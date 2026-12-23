@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+
 export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION = "2.0";
+export const FORMAT_ADAPTER_PROTOCOL_VERSION = "yoao-format-adapter/stdio-v1";
 
 export const INFERENCE_EXECUTION_MODES = Object.freeze(["container", "direct", "uv_venv"]);
 export const TARGET_OS_VALUES = Object.freeze(["linux", "darwin", "windows"]);
@@ -36,15 +39,13 @@ export const INFERENCE_CAPABILITIES = Object.freeze([
 
 const PROTOCOLS_BY_POINT = Object.freeze({
   inference: Object.freeze([INFERENCE_PROTOCOL_VERSION]),
-  notification_channel: Object.freeze(["yoao-notification-channel/v1"]),
-  format_adapter: Object.freeze(["yoao-format-adapter/v1", "yoao-format-adapter/v2"]),
+  format_adapter: Object.freeze([FORMAT_ADAPTER_PROTOCOL_VERSION]),
   trainer: Object.freeze(["yoao-trainer/v1"]),
   theme: Object.freeze(["yoao-theme/v1"]),
 });
 
 const CAPABILITIES_BY_POINT = Object.freeze({
   inference: new Set(INFERENCE_CAPABILITIES),
-  notification_channel: new Set(["deliver", "verify_address"]),
   format_adapter: new Set(["import", "export"]),
   trainer: new Set(["train", "evaluate", "preview", "export_weights"]),
   theme: new Set(["light", "dark", "theme.light", "theme.dark", "wcag-aa"]),
@@ -83,6 +84,7 @@ const INFERENCE_EXTENSION_KEYS = new Set([
   "lockfile_sha256",
   "target_artifacts",
   "weights",
+  "weight_plan",
 ]);
 const CATALOG_WEIGHT_KEYS = new Set([
   "id",
@@ -112,8 +114,6 @@ const CATALOG_TARGET_KEYS = new Set([
 ]);
 const CATALOG_ARTIFACTS_KEYS = new Set([
   "schema_version",
-  "plugin_id",
-  "version",
   "python_version",
   "lockfile",
   "lockfile_sha256",
@@ -122,6 +122,16 @@ const CATALOG_ARTIFACTS_KEYS = new Set([
   "models",
   "weights",
   "target_artifacts",
+]);
+const LEGACY_FLAT_INFERENCE_KEYS = new Set([
+  "models",
+  "pools",
+  "compute",
+  "sdk_compatibility",
+  "asset_manifest_sha256",
+  "allowed_asset_sources",
+  "managed_model_compatibility",
+  "execution_mode",
 ]);
 const MODEL_KEYS = new Set([
   "id",
@@ -160,15 +170,7 @@ const BUILTIN_FORMAT_IDS = new Set([
   "voc",
 ]);
 const BUILTIN_FORMAT_GROUPS = new Set(["yolo", "coco", "png-mask", "mot", "native-json"]);
-const FORMAT_ADAPTER_V1_EXTENSION_KEYS = new Set([
-  "format_id",
-  "adapter_version",
-  "manifest_version",
-  "media_types",
-  "option_schema",
-  "allowed_egress_hosts",
-]);
-const FORMAT_ADAPTER_V2_EXTENSION_KEYS = new Set([
+const FORMAT_ADAPTER_STDIO_V1_EXTENSION_KEYS = new Set([
   "format_id",
   "adapter_version",
   "manifest_version",
@@ -178,7 +180,6 @@ const FORMAT_ADAPTER_V2_EXTENSION_KEYS = new Set([
   "media_types",
   "import",
   "export",
-  "allowed_egress_hosts",
 ]);
 const FORMAT_ADAPTER_IMPORT_KEYS = new Set(["accept", "options"]);
 const FORMAT_ADAPTER_EXPORT_KEYS = new Set(["options", "includes_media"]);
@@ -211,7 +212,6 @@ const FORMAT_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 const GROUP_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const ACCEPT_EXT_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
 const ACCEPT_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/(\*|[a-z0-9][a-z0-9.+_-]*)$/;
-const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const OCI_DIGEST_RE =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -561,14 +561,6 @@ export function validateCatalogArtifacts(payload) {
   if (payload.schema_version !== undefined && payload.schema_version !== 1) {
     throw new Error("catalog artifacts schema_version must be 1");
   }
-  if (
-    typeof payload.plugin_id !== "string" ||
-    payload.plugin_id.length > 128 ||
-    !PLUGIN_ID_RE.test(payload.plugin_id)
-  ) {
-    throw new Error("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$ (1..128)");
-  }
-  validatePrintableText(payload.version, 128, "version");
   if (payload.python_version !== undefined && payload.python_version !== null) {
     validatePrintableText(payload.python_version, 64, "python_version");
   }
@@ -579,15 +571,24 @@ export function validateCatalogArtifacts(payload) {
     if (typeof payload.lockfile_sha256 !== "string" || !SHA256_HEX_RE.test(payload.lockfile_sha256)) {
       throw new Error("lockfile_sha256 must be a 64-char lowercase hex sha256");
     }
+    if (!payload.lockfile) {
+      throw new Error("lockfile_sha256 requires lockfile");
+    }
   }
   if (payload.artifact !== undefined && payload.artifact !== null) {
     validatePrintableText(payload.artifact, 512, "artifact");
+    if (/\s/.test(payload.artifact)) {
+      throw new Error("artifact must not contain whitespace");
+    }
   }
   if (payload.entrypoint !== undefined && payload.entrypoint !== null) {
     validateEntrypoint(payload.entrypoint, "catalog artifacts");
   }
   if (payload.models !== undefined) {
     validateCanonicalUniqueStrings(payload.models, "models");
+    if (payload.models.length > 128) {
+      throw new Error("models must contain at most 128 entries");
+    }
   }
   if (payload.weights !== undefined) {
     if (!Array.isArray(payload.weights)) {
@@ -628,11 +629,68 @@ export function validateCatalogArtifacts(payload) {
   return payload;
 }
 
+function validateWeightPlan(ext, modelIds) {
+  const plan = ext.weight_plan;
+  assertPlainObject(plan, "weight_plan");
+  assertAllowedKeys(plan, new Set(["weights", "selections"]), "weight_plan");
+  if (ext.execution_mode !== "uv_venv" || ext.weights !== undefined ||
+      !Array.isArray(plan.weights) || !plan.weights.length || plan.weights.length > 512 ||
+      !Array.isArray(plan.selections) || !plan.selections.length || plan.selections.length > 1024) {
+    throw new Error("invalid uv weight_plan");
+  }
+  const weights = new Map();
+  const ids = new Set();
+  for (const item of plan.weights) {
+    validateCatalogWeight(item, "weight_plan.weights");
+    if (!item.path.startsWith("models/") || !item.sha256 || !item.source_url ||
+        !item.auth_scope || !item.license || typeof item.redistributable !== "boolean" ||
+        !Number.isSafeInteger(item.size_bytes) || item.size_bytes <= 0 ||
+        weights.has(item.path) || ids.has(item.id)) {
+      throw new Error("weight_plan requires unique, pinned model assets");
+    }
+    weights.set(item.path, item);
+    ids.add(item.id);
+  }
+  const referenced = new Set();
+  const selected = new Set();
+  const selections = new Set();
+  for (const selection of plan.selections) {
+    assertPlainObject(selection, "weight_plan selection");
+    assertAllowedKeys(selection, new Set(["model_id", "variants", "asset_free", "assets"]), "weight_plan selection");
+    assertPlainObject(selection.variants, "weight_plan variants");
+    const key = serializeCanonicalJson([selection.model_id, selection.variants], "weight_plan");
+    if (!modelIds.has(selection.model_id) || selections.has(key) ||
+        Object.entries(selection.variants).flat().some(v => typeof v !== "string" || !v || v !== v.trim()) ||
+        selection.asset_free !== false || !Array.isArray(selection.assets) || !selection.assets.length) {
+      throw new Error("invalid weight_plan model selection");
+    }
+    selections.add(key);
+    selected.add(selection.model_id);
+    const paths = new Set();
+    for (const asset of selection.assets) {
+      assertPlainObject(asset, "weight_plan asset");
+      assertAllowedKeys(asset, new Set(["path", "size_bytes", "sha256"]), "weight_plan asset");
+      const weight = weights.get(asset.path);
+      if (!weight || paths.has(asset.path) || asset.sha256 !== weight.sha256 || asset.size_bytes !== weight.size_bytes) {
+        throw new Error("weight_plan selection does not match pinned weight");
+      }
+      paths.add(asset.path);
+      referenced.add(asset.path);
+    }
+  }
+  const canonical = serializeCanonicalJson(plan, "weight_plan").replace(/[^\x20-\x7e]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  if (selected.size !== modelIds.size || referenced.size !== weights.size ||
+      createHash("sha256").update(canonical).digest("hex") !== ext.asset_manifest_sha256) {
+    throw new Error("weight_plan does not match declared models, assets, or digest");
+  }
+}
+
 function validateInferenceExtension(ext, manifest, seenCaps) {
   assertPlainObject(ext, "inference extension");
   assertAllowedKeys(ext, INFERENCE_EXTENSION_KEYS, "inference extension");
 
-  const executionMode = ext.execution_mode === undefined ? "container" : ext.execution_mode;
+  const executionMode = ext.execution_mode;
   if (!INFERENCE_EXECUTION_MODES.includes(executionMode)) {
     throw new Error(`unsupported inference execution_mode: ${String(executionMode)}`);
   }
@@ -781,6 +839,10 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     }
   }
 
+  if (ext.weight_plan !== undefined) {
+    validateWeightPlan(ext, modelIds);
+  }
+
   if (executionMode === "container") {
     validateEntrypoint(manifest.entrypoint, "container inference");
     validateResource(manifest.resource, "container inference");
@@ -925,51 +987,9 @@ function validateAcceptEntry(value) {
   }
 }
 
-function validateEgressHost(host) {
-  if (
-    typeof host !== "string" ||
-    !host ||
-    host !== host.trim() ||
-    host.length > 253 ||
-    hasControlChars(host)
-  ) {
-    throw new Error("allowed_egress_hosts entries must be valid hostnames");
-  }
-  if (host.includes("://") || host.includes("/") || host.includes(":") || host.includes("*")) {
-    throw new Error("allowed_egress_hosts entries must be plain hostnames");
-  }
-  const lowered = host.replace(/\.+$/, "").toLowerCase();
-  if (!lowered || isForbiddenPublicHost(lowered)) {
-    throw new Error(`forbidden egress host: ${host}`);
-  }
-  if (IPV4_RE.test(lowered)) {
-    return lowered;
-  }
-  let asciiHost;
-  try {
-    asciiHost = new URL(`https://${lowered}`).hostname.toLowerCase();
-  } catch {
-    throw new Error(`invalid egress hostname: ${host}`);
-  }
-  if (
-    !asciiHost ||
-    asciiHost.length > 253 ||
-    isForbiddenPublicHost(asciiHost) ||
-    asciiHost.split(".").some((label) => !DOMAIN_LABEL_RE.test(label))
-  ) {
-    throw new Error(`invalid egress hostname: ${host}`);
-  }
-  return asciiHost;
-}
-
 function validateFormatAdapterExtension(ext, manifest, seenCaps) {
   assertPlainObject(ext, "format_adapter extension");
-  const isV2 = manifest.protocol_version === "yoao-format-adapter/v2";
-  assertAllowedKeys(
-    ext,
-    isV2 ? FORMAT_ADAPTER_V2_EXTENSION_KEYS : FORMAT_ADAPTER_V1_EXTENSION_KEYS,
-    "format_adapter extension",
-  );
+  assertAllowedKeys(ext, FORMAT_ADAPTER_STDIO_V1_EXTENSION_KEYS, "format_adapter extension");
   if (typeof ext.format_id !== "string" || !FORMAT_ID_RE.test(ext.format_id)) {
     throw new Error("extension.format_id must match ^[a-z][a-z0-9_-]{1,63}$");
   }
@@ -992,25 +1012,6 @@ function validateFormatAdapterExtension(ext, manifest, seenCaps) {
       throw new Error("extension.media_types must not contain duplicates");
     }
     seenMedia.add(mediaType);
-  }
-  if (ext.allowed_egress_hosts !== undefined) {
-    if (!Array.isArray(ext.allowed_egress_hosts) || ext.allowed_egress_hosts.length > 32) {
-      throw new Error("extension.allowed_egress_hosts must be an array with at most 32 entries");
-    }
-    const seenHosts = new Set();
-    for (const host of ext.allowed_egress_hosts) {
-      const normalized = validateEgressHost(host);
-      if (seenHosts.has(normalized)) {
-        throw new Error("extension.allowed_egress_hosts must not contain duplicates");
-      }
-      seenHosts.add(normalized);
-    }
-  }
-  if (!isV2) {
-    if (ext.option_schema !== undefined) {
-      validateOptionSchema(ext.option_schema, "extension.option_schema");
-    }
-    return;
   }
   if (ext.group !== undefined && ext.group !== null) {
     if (typeof ext.group !== "string" || !GROUP_ID_RE.test(ext.group)) {
@@ -1076,10 +1077,17 @@ function validateFormatAdapterExtension(ext, manifest, seenCaps) {
 
 export function validateManifest(manifest) {
   assertPlainObject(manifest, "manifest");
-  assertAllowedKeys(manifest, TOP_LEVEL_MANIFEST_KEYS, "manifest");
+  for (const key of Object.keys(manifest)) {
+    if (LEGACY_FLAT_INFERENCE_KEYS.has(key)) {
+      throw new Error(
+        `legacy flat inference manifest is unsupported; use layered ${EXTENSION_MANIFEST_SCHEMA} (manifest.json)`,
+      );
+    }
+  }
   if (manifest.manifest_schema !== EXTENSION_MANIFEST_SCHEMA) {
     throw new Error(`manifest_schema must be ${EXTENSION_MANIFEST_SCHEMA}`);
   }
+  assertAllowedKeys(manifest, TOP_LEVEL_MANIFEST_KEYS, "manifest");
   const point = manifest.extension_point;
   if (!Object.prototype.hasOwnProperty.call(PROTOCOLS_BY_POINT, point)) {
     throw new Error(`unsupported extension_point: ${String(point)}`);
@@ -1145,9 +1153,17 @@ export function validateManifest(manifest) {
     validateInferenceExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "format_adapter") {
     validateEntrypoint(manifest.entrypoint, point);
-    validateResource(manifest.resource, point);
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("format_adapter manifest must not carry an OCI artifact");
+    }
+    if (manifest.resource !== undefined && manifest.resource !== null) {
+      validateResource(manifest.resource, point);
+    }
     validateFormatAdapterExtension(manifest.extension, manifest, seenCaps);
   } else if (point === "theme") {
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("theme manifest must not carry an OCI artifact");
+    }
     if (manifest.entrypoint !== undefined && manifest.entrypoint !== null) {
       validateEntrypoint(manifest.entrypoint, "theme");
     }

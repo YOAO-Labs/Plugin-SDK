@@ -11,9 +11,11 @@ from uuid import UUID
 import httpx
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from yoao_plugin_sdk.inference.runtime.backend_auth import require_external_bearer
+from yoao_plugin_sdk.inference.runtime.plugin_service import (
+    direct_plugin_setup_fields,
+    install_plugin_boundary,
+)
 from yoao_plugin_sdk.inference.runtime.gpu_lifecycle import ManagedGpuLifecycle
 from yoao_plugin_sdk.inference.runtime.managed_pool import (
     BuildArtifact,
@@ -39,9 +41,6 @@ from yoao_protocol_v2.lifecycle import (
     parse_gpu_admission_header_values,
     parse_gpu_control_token_header_values,
 )
-from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
-from yoao_protocol_v2.routing_runtime import install_backend_routing_controller
-from yoao_protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
 from yoao_protocol_v2.version import PROTOCOL_VERSION, COMPAT_PROTOCOL_VERSIONS
 
 from .conversion import rectangles
@@ -97,7 +96,7 @@ def _validate_model_json(model_cls: type[Any], raw: bytes) -> Any:
 
 
 def create_detection_app(
-    provider: DetectionProvider, config: DetectionConfig
+    provider: DetectionProvider, config: DetectionConfig, *, bind_host: str | None = None
 ) -> FastAPI:
     """Compose one process, one pool, and one lifecycle around a provider."""
 
@@ -111,6 +110,27 @@ def create_detection_app(
         and bool(config.expected_registry_id)
         and bool(config.expected_gpu_resource_id)
     )
+
+    topology = {"models": {"cap": config.pool_capacity}}
+    if config.expected_registry_id is None and config.plugin_identity:
+        setup_fields = direct_plugin_setup_fields(
+            config.plugin_identity["plugin_id"],
+            config.plugin_identity["version"],
+            topology,
+            config.versions,
+            device="cpu" if config.device == "cpu" else "cuda",
+        )
+    else:
+        setup_fields = {
+            "pool_topology": topology,
+            "plugin_identity": dict(config.plugin_identity),
+        }
+    if config.expected_registry_id is not None:
+        setup_fields.update(
+            registry_id=config.expected_registry_id,
+            gpu_resource_id=config.expected_gpu_resource_id,
+            physical_gpu_uuid=config.physical_gpu_uuid,
+        )
 
     def resolve_managed(identity_obj: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         if config.managed_store is None:
@@ -194,24 +214,11 @@ def create_detection_app(
 
     app = FastAPI(title="YOAO detection plugin", lifespan=lifespan)
 
-    @app.middleware("http")
-    async def authentication(request: Request, call_next):
-        if request.url.path not in {
-            "/health",
-            ROUTE_CONTROL_PATH,
-            ROUTE_STATUS_PATH,
-            SCOPE_RETIREMENT_PATH,
-        }:
-            try:
-                require_external_bearer(request, config.token)
-            except HTTPException as exc:
-                return JSONResponse(
-                    status_code=exc.status_code, content={"detail": exc.detail}
-                )
-        return await call_next(request)
-
-    controller = install_backend_routing_controller(
-        app, registry_id=config.expected_registry_id
+    controller = install_plugin_boundary(
+        app,
+        config.expected_registry_id,
+        lifecycle_getter=lambda: lifecycle,
+        bind_host=bind_host,
     )
 
     def track(operation, future):
@@ -359,11 +366,7 @@ def create_detection_app(
             raise HTTPException(409, str(exc)) from exc
 
     def runtime_facts():
-        return dict(
-            config.runtime_info()
-            if callable(config.runtime_info)
-            else config.runtime_info
-        )
+        return config.runtime_info() if callable(config.runtime_info) else config.runtime_info
 
     @app.get("/health")
     async def health(request: Request, response: Response):
@@ -440,15 +443,11 @@ def create_detection_app(
             "supported_prompts": ["none"],
             "supported_geometric_outputs": ["bbox"],
             "models": [model],
-            "pool_topology": {"models": {"cap": config.pool_capacity}},
+            **setup_fields,
             "warmup_endpoint": True,
             "params": Params.model_json_schema(),
             "managed_model_compatibility": list(config.managed_model_compatibility),
-            "plugin_identity": dict(config.plugin_identity),
-            "runtime_info": runtime_facts(),
-            "physical_gpu_uuid": config.physical_gpu_uuid,
-            "registry_id": config.expected_registry_id,
-            "gpu_resource_id": config.expected_gpu_resource_id,
+            "runtime_info": {**runtime_facts(), **setup_fields.get("runtime_info", {})},
         }
         if config.evictable_verified:
             result["managed_lifecycle"] = ManagedLifecycleCapabilities().model_dump(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
 import stat
@@ -26,30 +28,23 @@ from yoao_plugin_sdk.cli import main as cli_main
 from yoao_plugin_sdk.format_adapter import (
     BUILTIN_FORMAT_GROUPS,
     BUILTIN_FORMAT_IDS,
+    DEFAULT_FILE_CHUNK_BYTES,
     FORMAT_ADAPTER_PROTOCOL,
-    FORMAT_ADAPTER_PROTOCOL_V1,
-    FORMAT_ADAPTER_PROTOCOL_V2,
+    FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
     MAX_EXPORT_FILES,
     MAX_EXPORT_MEDIA_LAYOUT,
     MAX_PARSED_ITEMS,
+    MAX_STDIO_RECORD_BYTES,
     SUPPORTED_FORMAT_ADAPTER_PROTOCOLS,
     ExportFile,
     ExportMediaRef,
-    ExportRenderRequest,
-    ExportRenderRequestV2,
-    ExportRenderResponse,
-    ExportRenderResponseV2,
-    FormatAdapterExportSpecV2,
-    FormatAdapterImportSpecV2,
-    ImportParseResponse,
-    ImportParseResponseV2,
+    ExportTaskRecord,
+    FormatAdapterExportSpec,
+    FormatAdapterImportSpec,
     ParsedAnnotation,
     ParsedItem,
-    SetupResponseV1,
-    SetupResponseV2,
 )
 from yoao_plugin_sdk.inference import INFERENCE_PROTOCOL_VERSION, SUPPORTED_CAPABILITIES
-from yoao_plugin_sdk.notification import DeliverRequest, DeliverResult, DeliveryEnvelope
 from yoao_plugin_sdk.trainer import (
     PREVIEW_MAX_POOL_BYTES,
     PREVIEW_MAX_SOURCE_BYTES,
@@ -201,17 +196,14 @@ def test_manifest_rejects_shell_entrypoint_and_self_reported_source_tier() -> No
                 "version": "0.1.0",
                 "publisher": "Test",
                 "license": "MIT",
-                "protocol_version": "yoao-format-adapter/v1",
+                "protocol_version": FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
                 "entrypoint": ["bash", "-c", "id"],
                 "capabilities": ["import"],
-                "resource": {"memory_mb": 128},
                 "extension": {
                     "format_id": "bad-shell",
                     "adapter_version": "0.1.0",
                     "manifest_version": "1",
                     "media_types": ["image"],
-                    "option_schema": {},
-                    "allowed_egress_hosts": [],
                 },
             }
         )
@@ -244,56 +236,44 @@ def test_auth_and_protocol_models(tmp_path: Path) -> None:
     assert verify_bearer_token("Bearer super-secret", "super-secret") is True
     assert verify_bearer_token("Bearer wrong", "super-secret") is False
 
-    req = DeliverRequest(
-        channel_id="feishu_dm",
-        envelope=DeliveryEnvelope(
-            event="task.rejected",
-            delivery_id="11111111-1111-4111-8111-111111111111",
-            occurred_at="2026-11-25T00:00:00Z",
-            data={"task_display_id": "T-1"},
-        ),
-        recipient_address={"open_id": "ou_123"},
-    )
-    assert req.channel_id == "feishu_dm"
-    assert DeliverResult(status="delivered", provider_message_id="om_1").status == "delivered"
-
-    parsed = ImportParseResponse(
-        items=[
-            ParsedItem(
-                media_path="a.jpg",
-                width=100,
-                height=100,
-                annotations=[
-                    ParsedAnnotation(
-                        class_name="car",
-                        tool_unit_id="bbox",
-                        geometry={"type": "bbox", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
-                    )
-                ],
+    item = ParsedItem(
+        media_path="a.jpg",
+        width=100,
+        height=100,
+        annotations=[
+            ParsedAnnotation(
+                class_name="car",
+                tool_unit_id="bbox",
+                geometry={"type": "bbox", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
             )
-        ]
+        ],
     )
-    assert len(json.loads(parsed.model_dump_json())["items"]) == 1
+    assert len(json.loads(item.model_dump_json())["annotations"]) == 1
 
-    export_req = ExportRenderRequest(
-        format_id="labelme-json",
-        media_type="image",
-        classes=["car"],
-        tasks=[{"file_path": "tasks/1/a.jpg", "width": 100, "height": 100, "annotations": []}],
+    export_task = ExportTaskRecord(
+        task_id="11111111-1111-4111-8111-111111111111",
+        file_path="tasks/1/a.jpg",
+        width=100,
+        height=100,
+        annotations=[],
     )
-    assert export_req.protocol_version == "yoao-format-adapter/v1"
-    export_res = ExportRenderResponse(files=[ExportFile.from_bytes("a.json", b"{}")])
-    assert export_res.files[0].decoded_bytes() == b"{}"
+    assert export_task.file_path == "tasks/1/a.jpg"
+    export_file = ExportFile.from_bytes("a.json", b"{}")
+    assert export_file.content_bytes() == b"{}"
     with pytest.raises(ValidationError):
         ExportFile.from_bytes("../escape.json", b"{}")
+    media_ref = ExportMediaRef(
+        task_id="11111111-1111-4111-8111-111111111111",
+        export_path="images/a.jpg",
+    )
+    assert media_ref.export_path == "images/a.jpg"
     with pytest.raises(ValidationError):
-        ExportRenderResponse(
-            files=[ExportFile.from_bytes("a.json", b"{}"), ExportFile.from_bytes("a.json", b"{}")]
-        )
+        ExportMediaRef(task_id="11111111-1111-4111-8111-111111111111", export_path="../a.jpg")
 
 
 def test_inference_extension_manifest_container_and_direct_modes(tmp_path: Path) -> None:
     base_extension = {
+        "execution_mode": "container",
         "models": [
             {
                 "id": "seg",
@@ -334,6 +314,10 @@ def test_inference_extension_manifest_container_and_direct_modes(tmp_path: Path)
         "resource": {"memory_mb": 2048},
         "extension": base_extension,
     }
+    missing_mode = dict(base_extension)
+    del missing_mode["execution_mode"]
+    with pytest.raises(ValidationError, match="execution_mode"):
+        ExtensionManifestV1.model_validate({**container_doc, "extension": missing_mode})
     parsed_container = ExtensionManifestV1.model_validate(container_doc)
     bound = parsed_container.bind_artifact(f"ghcr.io/yoao/yolo@sha256:{DIGEST_B}")
     assert bound.artifact == f"ghcr.io/yoao/yolo@sha256:{DIGEST_B}"
@@ -920,34 +904,53 @@ def test_trainer_package_preserves_exports_and_has_zero_ml_imports() -> None:
     assert json.loads(out) == []
 
 
-def test_deliver_result_and_train_event_validators_enforce_status_and_kind_invariants() -> None:
-    # DeliverResult valid variants
-    delivered = DeliverResult(status="delivered", provider_message_id="msg-1")
-    assert set(delivered.model_dump().keys()) == {
-        "status",
-        "provider_message_id",
-        "reason",
-        "retry_after_seconds",
-    }
-    assert DeliverResult(status="delivered").provider_message_id is None
-    assert DeliverResult(status="retryable", reason="rate limited", retry_after_seconds=30).retry_after_seconds == 30
-    assert DeliverResult(status="permanent", reason="invalid recipient").retry_after_seconds is None
+def test_manifest_and_cli_reject_removed_notification_channel(tmp_path: Path) -> None:
+    assert "notification_channel" not in EXTENSION_POINTS
+    assert EXTENSION_POINTS == ("inference", "format_adapter", "trainer", "theme")
+    assert importlib.util.find_spec("yoao_plugin_sdk.notification") is None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("yoao_plugin_sdk.notification")
 
-    # DeliverResult illegal combinations
-    for bad_deliver in (
-        {"status": "delivered", "reason": "should not exist"},
-        {"status": "delivered", "retry_after_seconds": 10},
-        {"status": "delivered", "provider_message_id": "   "},
-        {"status": "retryable"},
-        {"status": "retryable", "reason": "   "},
-        {"status": "retryable", "reason": "err", "provider_message_id": "msg-1"},
-        {"status": "permanent"},
-        {"status": "permanent", "reason": "err", "provider_message_id": "msg-1"},
-        {"status": "permanent", "reason": "err", "retry_after_seconds": 30},
-    ):
-        with pytest.raises(ValidationError):
-            DeliverResult.model_validate(bad_deliver)
+    with pytest.raises(ValidationError):
+        ExtensionManifestV1.model_validate(
+            {
+                "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+                "extension_point": "notification_channel",
+                "plugin_id": "legacy.notification.feishu",
+                "version": "1.0.0",
+                "publisher": "Legacy Publisher",
+                "license": "MIT",
+                "protocol_version": "yoao-notification-channel/v1",
+                "entrypoint": ["python", "-m", "plugin.server"],
+                "capabilities": ["deliver", "verify_address"],
+                "resource": {"memory_mb": 128},
+                "extension": {"channel_id": "feishu_dm"},
+            }
+        )
 
+    with pytest.raises(ValidationError):
+        ExtensionManifestV1.model_validate(
+            {
+                "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+                "extension_point": "trainer",
+                "plugin_id": "legacy.notification.protocol",
+                "version": "1.0.0",
+                "publisher": "Legacy Publisher",
+                "license": "MIT",
+                "protocol_version": "yoao-notification-channel/v1",
+                "entrypoint": ["python", "-m", "plugin.trainer"],
+                "capabilities": ["train"],
+                "resource": {"memory_mb": 128},
+                "extension": {},
+            }
+        )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["init", "--type", "notification_channel", str(tmp_path / "notif")])
+    assert exc_info.value.code == 2
+
+
+def test_train_event_validator_enforces_kind_invariants() -> None:
     # TrainEventV1 kind-coupled invariants (and zero extra serialized fields)
     valid_events = [
         TrainEventV1(seq=1, kind="phase", phase="preparing"),
@@ -981,12 +984,15 @@ def test_deliver_result_and_train_event_validators_enforce_status_and_kind_invar
             TrainEventV1.model_validate(bad_event)
 
 
-def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) -> None:
-    assert FORMAT_ADAPTER_PROTOCOL == FORMAT_ADAPTER_PROTOCOL_V1 == "yoao-format-adapter/v1"
-    assert FORMAT_ADAPTER_PROTOCOL_V2 == "yoao-format-adapter/v2"
-    assert SUPPORTED_FORMAT_ADAPTER_PROTOCOLS == frozenset(
-        {"yoao-format-adapter/v1", "yoao-format-adapter/v2"}
+def test_format_adapter_stdio_v1_models_and_manifest_rules(tmp_path: Path) -> None:
+    assert (
+        FORMAT_ADAPTER_PROTOCOL
+        == FORMAT_ADAPTER_PROTOCOL_STDIO_V1
+        == "yoao-format-adapter/stdio-v1"
     )
+    assert SUPPORTED_FORMAT_ADAPTER_PROTOCOLS == frozenset({"yoao-format-adapter/stdio-v1"})
+    assert MAX_STDIO_RECORD_BYTES == 4 * 1024 * 1024
+    assert DEFAULT_FILE_CHUNK_BYTES == 256 * 1024
     assert MAX_PARSED_ITEMS == MAX_EXPORT_MEDIA_LAYOUT == MAX_EXPORT_FILES == 10_000
     reserved_groups = ("yolo", "coco", "png-mask", "mot", "native-json")
     assert set(reserved_groups) <= BUILTIN_FORMAT_GROUPS
@@ -995,7 +1001,6 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
     long_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     assert 64 < len(long_mime) <= 128
 
-    # Manifest accepts valid v1 and v2 format_adapter extensions, rejects v3 and invalid extensions.
     base_manifest = {
         "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
         "extension_point": "format_adapter",
@@ -1004,25 +1009,11 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
         "display_name": "LabelMe JSON",
         "publisher": "YOAO Official",
         "license": "MIT",
-        "entrypoint": ["node", "src/server.mjs"],
+        "protocol_version": FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
+        "entrypoint": ["python", "-m", "labelme_json.adapter"],
         "capabilities": ["import", "export"],
-        "resource": {"memory_mb": 128},
     }
-    valid_v1_ext = {
-        "format_id": "labelme-json",
-        "adapter_version": "1.0.0",
-        "manifest_version": "1",
-        "media_types": ["image"],
-        "option_schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "ignore_unsupported_shapes": {"type": "boolean", "default": True},
-            },
-        },
-        "allowed_egress_hosts": ["api.example.com"],
-    }
-    valid_v2_ext = {
+    valid_ext = {
         "format_id": "labelme-json",
         "adapter_version": "2.0.0",
         "manifest_version": "1",
@@ -1050,322 +1041,92 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
             },
             "includes_media": False,
         },
-        "allowed_egress_hosts": [],
     }
-    assert (
-        ExtensionManifestV1.model_validate(
-            {
-                **base_manifest,
-                "version": "1.0.0",
-                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
-                "extension": valid_v1_ext,
-            }
-        ).protocol_version
-        == FORMAT_ADAPTER_PROTOCOL_V1
+
+    parsed = ExtensionManifestV1.model_validate({**base_manifest, "extension": valid_ext})
+    assert parsed.protocol_version == FORMAT_ADAPTER_PROTOCOL_STDIO_V1
+    assert parsed.resource is None
+    assert parsed.artifact is None
+    with pytest.raises(ValueError, match="format_adapter manifest cannot bind an OCI artifact"):
+        parsed.bind_artifact(f"ghcr.io/yoao/labelme@sha256:{DIGEST_A}")
+
+    # Optional resource is allowed when valid.
+    with_resource = ExtensionManifestV1.model_validate(
+        {**base_manifest, "resource": {"memory_mb": 256}, "extension": valid_ext}
     )
-    assert (
-        ExtensionManifestV1.model_validate(
-            {
-                **base_manifest,
-                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-                "extension": valid_v2_ext,
-            }
-        ).protocol_version
-        == FORMAT_ADAPTER_PROTOCOL_V2
-    )
+    assert with_resource.resource is not None
+    assert with_resource.resource.memory_mb == 256
+
     for bad_manifest in (
-        {**base_manifest, "protocol_version": "yoao-format-adapter/v3", "extension": valid_v2_ext},
+        {**base_manifest, "protocol_version": "yoao-format-adapter/v1", "extension": valid_ext},
+        {**base_manifest, "protocol_version": "yoao-format-adapter/v2", "extension": valid_ext},
+        {**base_manifest, "protocol_version": "yoao-format-adapter/v3", "extension": valid_ext},
         {
             **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "extension": {**valid_v2_ext, "option_schema": {}},
+            "artifact": f"ghcr.io/yoao/labelme@sha256:{DIGEST_A}",
+            "extension": valid_ext,
         },
-        {
-            **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
-            "extension": {**valid_v1_ext, "import": {"accept": [".json"], "options": {}}},
-        },
-        {
-            **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "capabilities": ["export"],
-            "extension": valid_v2_ext,
-        },
-        {
-            **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "capabilities": ["import"],
-            "extension": valid_v2_ext,
-        },
+        {**base_manifest, "entrypoint": None, "extension": valid_ext},
+        {**base_manifest, "resource": {"memory_mb": 8}, "extension": valid_ext},
+        {**base_manifest, "extension": {**valid_ext, "option_schema": {}}},
+        {**base_manifest, "extension": {**valid_ext, "allowed_egress_hosts": []}},
+        {**base_manifest, "capabilities": ["export"], "extension": valid_ext},
+        {**base_manifest, "capabilities": ["import"], "extension": valid_ext},
         *(
-            {
-                **base_manifest,
-                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-                "extension": {**valid_v2_ext, "group": group},
-            }
+            {**base_manifest, "extension": {**valid_ext, "group": group}}
             for group in reserved_groups
         ),
+        {**base_manifest, "extension": {**valid_ext, "format_id": "coco"}},
         {
             **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "extension": {**valid_v2_ext, "format_id": "coco"},
+            "extension": {**valid_ext, "group": None, "group_description": None},
         },
         {
             **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "extension": {**valid_v2_ext, "group": None, "group_description": None},
+            "extension": {
+                **valid_ext,
+                "import": {"accept": ["application/" + "a" * 117], "options": {}},
+            },
         },
         {
             **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-            "extension": {**valid_v2_ext, "allowed_egress_hosts": ["127.0.0.1"]},
-        },
-        {
-            **base_manifest,
-            "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
-            "extension": {**valid_v1_ext, "allowed_egress_hosts": ["https://example.com"]},
+            "extension": {
+                **valid_ext,
+                "export": {
+                    "options": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"overwrite": {"type": "boolean"}},
+                    }
+                },
+            },
         },
     ):
         with pytest.raises(ValidationError):
             ExtensionManifestV1.model_validate(bad_manifest)
 
-    # CLI scaffold emits a valid v2 format_adapter manifest.
+    # Spec models validate accept entries and option schemas cleanly.
+    import_spec = FormatAdapterImportSpec(accept=[".json", "application/json", "image/*", long_mime])
+    assert len(import_spec.accept) == 4
+    export_spec = FormatAdapterExportSpec(includes_media=True)
+    assert export_spec.includes_media is True
+
+    # CLI scaffold emits a runnable stdio-v1 package with no Dockerfile or resource requirement.
     scaffold_dir = tmp_path / "custom-labelme"
     assert cli_main(["init", "--type", "format_adapter", str(scaffold_dir)]) == 0
+    assert not (scaffold_dir / "Dockerfile").exists()
+    assert (scaffold_dir / "pyproject.toml").is_file()
+    assert (scaffold_dir / "src" / "custom_labelme" / "adapter.py").is_file()
+    assert (scaffold_dir / "tests" / "test_adapter.py").is_file()
     scaffolded = load_manifest_file(scaffold_dir / "manifest.json")
-    assert scaffolded.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
+    assert scaffolded.protocol_version == FORMAT_ADAPTER_PROTOCOL_STDIO_V1
+    assert scaffolded.resource is None
+    assert scaffolded.artifact is None
+    assert "allowed_egress_hosts" not in scaffolded.extension
     assert scaffolded.extension["import"] == {"accept": [".json"], "options": {}}
     assert scaffolded.extension["export"] == {"options": {}, "includes_media": False}
-    assert scaffolded.extension["allowed_egress_hosts"] == []
 
-    # SetupResponseV1 valid and negative checks.
-    setup_v1 = SetupResponseV1(
-        format_id="labelme-json",
-        adapter_version="1.0.0",
-        display_name="LabelMe JSON",
-        description="v1 adapter",
-        homepage="https://example.com/labelme",
-        media_types=["image"],
-        capabilities=["import", "export"],
-        option_schema={
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "ignore_unsupported_shapes": {"type": "boolean", "default": True},
-            },
-        },
-    )
-    assert setup_v1.protocol_version == FORMAT_ADAPTER_PROTOCOL_V1
-    assert setup_v1.manifest_version == "1"
-    with pytest.raises(ValidationError):
-        SetupResponseV1.model_validate(
-            {
-                **setup_v1.model_dump(),
-                "option_schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"overwrite": {"type": "boolean"}},
-                },
-            }
-        )
-    with pytest.raises(ValidationError):
-        SetupResponseV1.model_validate({**setup_v1.model_dump(), "homepage": "http://example.com"})
-
-    # SetupResponseV2 alias parsing/dumping, group, accept, and directional option schemas.
-    setup_v2_payload = {
-        "protocol_version": FORMAT_ADAPTER_PROTOCOL_V2,
-        "format_id": "labelme-json",
-        "adapter_version": "2.0.0",
-        "manifest_version": "1",
-        "display_name": "LabelMe JSON",
-        "description": "Zero-dependency Node.js LabelMe JSON adapter.",
-        "homepage": "https://github.com/yoao-ai/yoao-plugins",
-        "group": "labelme",
-        "group_label": "LabelMe",
-        "group_description": "LabelMe JSON desktop annotation format.",
-        "media_types": ["image"],
-        "capabilities": ["import", "export"],
-        "import": {
-            "accept": [".json", "application/json", "image/*", long_mime],
-            "options": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "ignore_unsupported_shapes": {
-                        "type": "boolean",
-                        "title": "Ignore unsupported shapes",
-                        "default": True,
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["strict", "lenient"],
-                        "default": "lenient",
-                    },
-                },
-                "required": ["mode"],
-            },
-        },
-        "export": {
-            "options": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "include_images": {
-                        "type": "boolean",
-                        "title": "Include original images",
-                        "default": False,
-                    },
-                },
-            },
-            "includes_media": False,
-        },
-    }
-    setup_v2 = SetupResponseV2.model_validate(setup_v2_payload)
-    assert setup_v2.import_spec is not None
-    assert setup_v2.import_spec.accept == [".json", "application/json", "image/*", long_mime]
-    assert setup_v2.export_spec is not None
-    assert setup_v2.export_spec.includes_media is False
-    dumped_alias = setup_v2.model_dump(by_alias=True)
-    assert "import" in dumped_alias and "export" in dumped_alias
-    assert dumped_alias["group"] == "labelme"
-
-    setup_v2_by_name = SetupResponseV2(
-        format_id="labelme-json",
-        adapter_version="2.0.0",
-        display_name="LabelMe JSON",
-        media_types=["image"],
-        capabilities=["import", "export"],
-        import_spec=FormatAdapterImportSpecV2(accept=[".json"]),
-        export_spec=FormatAdapterExportSpecV2(includes_media=True),
-    )
-    assert setup_v2_by_name.model_dump(by_alias=True)["export"]["includes_media"] is True
-
-    # SetupResponseV2 negative cases.
-    invalid_setup_v2_cases: list[dict[str, Any]] = [
-        # Reserved property 'overwrite'
-        {
-            **setup_v2_payload,
-            "import": {
-                "accept": [".json"],
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"overwrite": {"type": "boolean"}},
-                },
-            },
-        },
-        {
-            **setup_v2_payload,
-            "export": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"overwrite": {"type": "boolean"}},
-                },
-            },
-        },
-        # group_label / group_description without group
-        {**setup_v2_payload, "group": None, "group_description": None},
-        {**setup_v2_payload, "group": None, "group_label": None},
-        # Invalid or reserved built-in group / format_id
-        {**setup_v2_payload, "group": "LabelMe"},
-        {**setup_v2_payload, "group": "1bad"},
-        *({**setup_v2_payload, "group": group} for group in reserved_groups),
-        {**setup_v2_payload, "format_id": "coco"},
-        # import / export spec without corresponding capability
-        {**setup_v2_payload, "capabilities": ["export"]},
-        {**setup_v2_payload, "capabilities": ["import"]},
-        # Bad accept entries (bad pattern, control char, duplicates, >128 chars)
-        {**setup_v2_payload, "import": {"accept": ["json"]}},
-        {**setup_v2_payload, "import": {"accept": ["*.json"]}},
-        {**setup_v2_payload, "import": {"accept": [".json\n"]}},
-        {**setup_v2_payload, "import": {"accept": [".json", ".json"]}},
-        {**setup_v2_payload, "import": {"accept": ["application/" + "a" * 117]}},
-        # Closed schema violations
-        {**setup_v2_payload, "option_schema": {}},
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": True,
-                    "properties": {},
-                }
-            },
-        },
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"bad_type": {"type": "array"}},
-                }
-            },
-        },
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {f"p{i}": {"type": "boolean"} for i in range(9)},
-                }
-            },
-        },
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"a": {"type": "string"}},
-                    "required": ["missing"],
-                }
-            },
-        },
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"a": {"type": "string", "enum": []}},
-                }
-            },
-        },
-        {
-            **setup_v2_payload,
-            "import": {
-                "options": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "a": {"type": "string", "description": "x" * 9000},
-                    },
-                }
-            },
-        },
-    ]
-    for bad_setup in invalid_setup_v2_cases:
-        with pytest.raises(ValidationError):
-            SetupResponseV2.model_validate(bad_setup)
-
-    # ImportParseResponse supports v1 and v2; ImportParseResponseV2 pins v2.
-    assert ImportParseResponse().protocol_version == FORMAT_ADAPTER_PROTOCOL_V1
-    assert (
-        ImportParseResponse(protocol_version=FORMAT_ADAPTER_PROTOCOL_V2).protocol_version
-        == FORMAT_ADAPTER_PROTOCOL_V2
-    )
-    parse_v2 = ImportParseResponseV2(items=[])
-    assert isinstance(parse_v2, ImportParseResponse)
-    assert parse_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
-    with pytest.raises(ValidationError):
-        ImportParseResponseV2.model_validate(
-            {"protocol_version": FORMAT_ADAPTER_PROTOCOL_V1, "items": []}
-        )
-
-    # ParsedAnnotation / ParsedItem / ImportParseResponse bounds parity
+    # ParsedAnnotation / ParsedItem bounds parity.
     with pytest.raises(ValidationError):
         ParsedAnnotation(
             class_name="car",
@@ -1377,96 +1138,6 @@ def test_format_adapter_v1_and_v2_models_and_manifest_protocols(tmp_path: Path) 
         ParsedItem(media_path="a.jpg", losses=[f"loss_{i}" for i in range(17)])
     with pytest.raises(ValidationError):
         ParsedItem(media_path="a.jpg", warnings=[{"code": f"w_{i}"} for i in range(33)])
-    with pytest.raises(ValidationError):
-        ImportParseResponse(items=[ParsedItem(media_path=f"{i}.jpg") for i in range(MAX_PARSED_ITEMS + 1)])
-
-    # ExportRenderRequestV2 defaults to v2 and rejects v1.
-    req_v2 = ExportRenderRequestV2(
-        format_id="labelme-json",
-        media_type="image",
-        options={"include_images": True},
-        classes=["car"],
-        tasks=[],
-    )
-    assert req_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
-    with pytest.raises(ValidationError):
-        ExportRenderRequestV2.model_validate(
-            {
-                "protocol_version": FORMAT_ADAPTER_PROTOCOL_V1,
-                "format_id": "labelme-json",
-                "media_type": "image",
-            }
-        )
-
-    # ExportMediaRef & ExportRenderResponseV2 valid and negative invariants.
-    uid1 = "11111111-1111-4111-8111-111111111111"
-    uid2 = "22222222-2222-4222-8222-222222222222"
-    res_v2 = ExportRenderResponseV2(
-        files=[
-            ExportFile.from_bytes("001.json", b"{}"),
-            ExportFile.from_bytes("images/001.jpg.json", b"{}"),
-        ],
-        media_layout=[
-            ExportMediaRef(task_id=uid1, path="images/001.jpg"),
-            ExportMediaRef(task_id=uid2, path="images/002.png"),
-        ],
-    )
-    assert res_v2.protocol_version == FORMAT_ADAPTER_PROTOCOL_V2
-    assert len(res_v2.media_layout) == 2
-
-    # Bad UUID and unsafe path in ExportMediaRef
-    for bad_uid in (
-        "11111111-1111-4111-8111-11111111111A",
-        "11111111111141118111111111111111",
-        "not-a-uuid",
-    ):
-        with pytest.raises(ValidationError):
-            ExportMediaRef(task_id=bad_uid, path="images/001.jpg")
-    for bad_path in ("../escape.jpg", "/abs.jpg", "images\\a.jpg", "images//a.jpg", "images/"):
-        with pytest.raises(ValidationError):
-            ExportMediaRef(task_id=uid1, path=bad_path)
-
-    # Duplicate task_id in media_layout
-    with pytest.raises(ValidationError):
-        ExportRenderResponseV2(
-            files=[],
-            media_layout=[
-                ExportMediaRef(task_id=uid1, path="images/a.jpg"),
-                ExportMediaRef(task_id=uid1, path="images/b.jpg"),
-            ],
-        )
-
-    # Case-insensitive path collision between files and media_layout
-    with pytest.raises(ValidationError):
-        ExportRenderResponseV2(
-            files=[ExportFile.from_bytes("Images/A.JPG", b"{}")],
-            media_layout=[ExportMediaRef(task_id=uid1, path="images/a.jpg")],
-        )
-
-    # Directory-prefix collision in both orders (case-insensitive)
-    with pytest.raises(ValidationError):
-        ExportRenderResponseV2(
-            files=[ExportFile.from_bytes("images", b"{}")],
-            media_layout=[ExportMediaRef(task_id=uid1, path="images/a.jpg")],
-        )
-    with pytest.raises(ValidationError):
-        ExportRenderResponseV2(
-            files=[ExportFile.from_bytes("a/b/c.json", b"{}")],
-            media_layout=[ExportMediaRef(task_id=uid1, path="A/B")],
-        )
-
-    # Combined count exceeding MAX_EXPORT_FILES
-    with pytest.raises(ValidationError):
-        ExportRenderResponseV2(
-            files=[ExportFile.from_bytes(f"f/{i}.json", b"{}") for i in range(6000)],
-            media_layout=[
-                ExportMediaRef(
-                    task_id=f"{i:08x}-1111-4111-8111-111111111111",
-                    path=f"m/{i}.jpg",
-                )
-                for i in range(4001)
-            ],
-        )
 
 
 def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: Path) -> None:
@@ -1550,11 +1221,8 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
     )
     assert theme.icon == "icon.svg"
 
-    # CatalogArtifactsManifestV1 valid & negative checks
     catalog_doc = {
         "schema_version": 1,
-        "plugin_id": "rapidocr",
-        "version": "0.1.0",
         "python_version": ">=3.10",
         "lockfile": "uv.lock",
         "lockfile_sha256": DIGEST_A,
@@ -1594,6 +1262,43 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
     assert isinstance(loaded.target_artifacts[0], CatalogTargetArtifactV1)
     assert isinstance(loaded.weights[0], CatalogWeightAssetV1)
 
+    for forbidden_identity in (
+        {"plugin_id": "rapidocr"},
+        {"version": "0.1.0"},
+        {"protocol_version": "yoao-inference/v2"},
+    ):
+        with pytest.raises(ValidationError):
+            validate_catalog_artifacts_dict({**catalog_doc, **forbidden_identity})
+
+    with pytest.raises(ValidationError, match="flat"):
+        ExtensionManifestV1.model_validate(
+            {
+                "plugin_id": "legacy.flat",
+                "version": "1.0.0",
+                "publisher": "Test",
+                "license": "MIT",
+                "capabilities": ["inference"],
+                "models": [],
+                "pools": {"models": {"cap": 1}},
+            }
+        )
+    with pytest.raises(ValidationError, match="manifest_schema"):
+        ExtensionManifestV1.model_validate(
+            {
+                "extension_point": "theme",
+                "plugin_id": "missing.schema",
+                "version": "1.0.0",
+                "publisher": "Test",
+                "license": "MIT",
+                "protocol_version": "yoao-theme/v1",
+                "capabilities": ["dark"],
+            }
+        )
+    legacy_path = tmp_path / "yoao-plugin.json"
+    legacy_path.write_text(json.dumps(uv_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        load_manifest_file(legacy_path)
+
     with pytest.raises(ValidationError, match="redistributable=False"):
         validate_catalog_artifacts_dict(
             {
@@ -1629,3 +1334,89 @@ def test_uv_venv_manifest_target_matrix_and_trainer_entrypoint_digest(tmp_path: 
         trainer_entrypoint_digest([])
     with pytest.raises(ValueError, match="non-empty sequence"):
         trainer_entrypoint_digest("yoao-trainer-ultralytics")
+
+
+def test_weight_plan_manifest_validates_without_inference_contract(monkeypatch) -> None:
+    import builtins
+    import hashlib
+
+    real_import = builtins.__import__
+
+    def _block_inference_contract(name, *args, **kwargs):
+        if name == "yoao_inference_contract" or name.startswith("yoao_inference_contract."):
+            raise ModuleNotFoundError("blocked yoao_inference_contract")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_inference_contract)
+
+    plan = {
+        "weights": [
+            {
+                "id": "demo-v1",
+                "path": "models/demo.onnx",
+                "sha256": DIGEST_A,
+                "size_bytes": 128,
+                "license": "MIT",
+                "auth_scope": "public",
+                "redistributable": True,
+                "source_url": "https://example.com/demo.onnx",
+            }
+        ],
+        "selections": [
+            {
+                "model_id": "demo",
+                "variants": {"size": "s"},
+                "asset_free": False,
+                "assets": [
+                    {
+                        "path": "models/demo.onnx",
+                        "sha256": DIGEST_A,
+                        "size_bytes": 128,
+                    }
+                ],
+            }
+        ],
+    }
+    digest = hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    doc = {
+        "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+        "extension_point": "inference",
+        "plugin_id": "demo.uv.weight-plan",
+        "version": "1.0.0",
+        "display_name": "Demo Weight Plan",
+        "publisher": "Demo",
+        "license": "MIT",
+        "protocol_version": INFERENCE_PROTOCOL_VERSION,
+        "capabilities": ["inference"],
+        "entrypoint": ["demo-infer"],
+        "extension": {
+            "execution_mode": "uv_venv",
+            "lockfile_sha256": DIGEST_C,
+            "asset_manifest_sha256": digest,
+            "weight_plan": plan,
+            "pools": {"default": {"cap": 1}},
+            "compute": {"device": "cpu"},
+            "models": [
+                {
+                    "id": "demo",
+                    "task": "detect",
+                    "is_interactive": False,
+                    "supported_prompts": ["none"],
+                    "supported_inputs": ["full_image"],
+                    "supported_geometric_outputs": ["bbox"],
+                }
+            ],
+        },
+    }
+    parsed = ExtensionManifestV1.model_validate(doc)
+    assert parsed.plugin_id == "demo.uv.weight-plan"
+
+    with pytest.raises(ValidationError, match="matching uv asset manifest digest"):
+        ExtensionManifestV1.model_validate(
+            {
+                **doc,
+                "extension": {**doc["extension"], "asset_manifest_sha256": DIGEST_B},
+            }
+        )

@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from yoao_inference_contract import plugin as platform_plugin
 from yoao_plugin_sdk import manifest as sdk_manifest
+from yoao_plugin_sdk.inference import runtime
 from yoao_plugin_sdk.inference.authoring.manifest import load_manifest
 from yoao_task_contract import Task
 
@@ -71,6 +72,7 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
         "target_artifacts",
         "weights",
     }
+    _PLATFORM_UV_OPTIONAL_FIELDS = {"weight_plan"}
     for sdk_model, platform_model in pairs:
         sdk_schema = _deref_schema(sdk_model.model_json_schema())
         platform_schema = _deref_schema(platform_model.model_json_schema())
@@ -78,7 +80,11 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
             extra_props = set(sdk_schema["properties"]) - set(platform_schema["properties"])
             assert extra_props <= _UV_FORWARD_OPTIONAL_FIELDS
             assert not (extra_props & set(sdk_schema.get("required", ())))
+            platform_extra = set(platform_schema["properties"]) - set(sdk_schema["properties"])
+            assert platform_extra <= _PLATFORM_UV_OPTIONAL_FIELDS
+            assert not (platform_extra & set(platform_schema.get("required", ())))
             strip_uv = "uv_venv" not in platform_plugin.INFERENCE_EXECUTION_MODES
+            shared_keys = set(sdk_schema["properties"]) & set(platform_schema["properties"])
             sdk_schema = {
                 **sdk_schema,
                 "properties": {
@@ -94,7 +100,15 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
                         else prop
                     )
                     for key, prop in sdk_schema["properties"].items()
-                    if key in platform_schema["properties"]
+                    if key in shared_keys
+                },
+            }
+            platform_schema = {
+                **platform_schema,
+                "properties": {
+                    key: prop
+                    for key, prop in platform_schema["properties"].items()
+                    if key in shared_keys
                 },
             }
         assert sdk_schema == platform_schema, (
@@ -126,9 +140,9 @@ def test_inference_manifest_constants_and_json_schemas_match_platform_contract()
     }
 
 
-def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path: Path) -> None:
-    artifact = f"registry.example/yolo@sha256:{DIGEST_B}"
-    layered_direct = {
+@pytest.fixture
+def layered_direct():
+    return {
         "manifest_schema": sdk_manifest.EXTENSION_MANIFEST_SCHEMA,
         "extension_point": "inference",
         "plugin_id": "demo.ocr",
@@ -157,15 +171,67 @@ def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path:
             ],
         },
     }
-    v1_file = tmp_path / "v1.json"
+
+
+def test_manifest_identity_uses_only_the_running_distribution(tmp_path, monkeypatch, layered_direct):
+    site = tmp_path / "site-packages"
+    info = site / "demo_ocr-2.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Name: demo-ocr\nVersion: 2.0\n")
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\n")
+    packaged = tmp_path / "share" / "demo-ocr" / "manifest.json"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(json.dumps(layered_direct))
+    record = info / "RECORD"
+    record.write_text("../share/demo-ocr/manifest.json,,\n")
+    monkeypatch.syspath_prepend(str(site))
+
+    assert runtime.plugin_manifest_identity("demo-ocr", source_root=site) == {
+        "plugin_id": "demo.ocr", "version": "1.0.0",
+    }
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text('[project]\nname = "demo-ocr"\n')
+    (source / "manifest.json").write_text(json.dumps({**layered_direct, "version": "1.1.0"}))
+    assert runtime.plugin_manifest_identity("demo-ocr", source_root=source) == {
+        "plugin_id": "demo.ocr", "version": "1.1.0",
+    }
+
+    packaged.write_text(json.dumps({**layered_direct, "version": ""}))
+    with pytest.raises(ValueError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+    (site / "pyproject.toml").write_text('[project]\nname = "unrelated"\n')
+    (site / "manifest.json").write_text(json.dumps(layered_direct))
+    packaged.unlink()
+    with pytest.raises(FileNotFoundError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+    packaged.write_text(json.dumps(layered_direct))
+    record.write_text("demo_ocr.py,,\n")
+    with pytest.raises(FileNotFoundError):
+        runtime.plugin_manifest_identity("demo-ocr", source_root=site)
+
+
+def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(
+    tmp_path: Path, layered_direct
+) -> None:
+    artifact = f"registry.example/yolo@sha256:{DIGEST_B}"
+    v1_file = tmp_path / "manifest.json"
     v1_file.write_text(json.dumps(layered_direct), encoding="utf-8")
     loaded_v1 = load_manifest(v1_file)
     assert loaded_v1.execution_mode == "direct"
     assert loaded_v1.artifact is None
 
-    roundtrip_v1_file = tmp_path / "roundtrip-v1.json"
-    roundtrip_v1_file.write_text(loaded_v1.model_dump_json(), encoding="utf-8")
-    assert load_manifest(roundtrip_v1_file) == loaded_v1
+    legacy_named = tmp_path / "yoao-plugin.json"
+    legacy_named.write_text(json.dumps(layered_direct), encoding="utf-8")
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        load_manifest(legacy_named)
+    with pytest.raises(ValueError, match="yoao-plugin.json"):
+        sdk_manifest.load_manifest_file(legacy_named)
+
+    projected_file = tmp_path / "projected.json"
+    projected_file.write_text(loaded_v1.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="layered"):
+        load_manifest(projected_file)
 
     legacy_flat = {
         "plugin_id": "legacy.det",
@@ -194,13 +260,14 @@ def test_load_manifest_supports_v1_layered_legacy_flat_and_round_trips(tmp_path:
     }
     legacy_file = tmp_path / "legacy.json"
     legacy_file.write_text(json.dumps(legacy_flat), encoding="utf-8")
-    loaded_legacy = load_manifest(legacy_file)
-    assert loaded_legacy.artifact == artifact
-    assert set(loaded_legacy.model_dump(mode="json")) == set(legacy_flat)
+    with pytest.raises(ValueError, match="manifest_schema|flat"):
+        load_manifest(legacy_file)
+    with pytest.raises(ValidationError, match="flat"):
+        sdk_manifest.ExtensionManifestV1.model_validate(legacy_flat)
 
-    roundtrip_legacy_file = tmp_path / "roundtrip-legacy.json"
-    roundtrip_legacy_file.write_text(loaded_legacy.model_dump_json(), encoding="utf-8")
-    assert load_manifest(roundtrip_legacy_file) == loaded_legacy
+    missing_schema = {k: v for k, v in layered_direct.items() if k != "manifest_schema"}
+    with pytest.raises(ValidationError, match="manifest_schema"):
+        sdk_manifest.ExtensionManifestV1.model_validate(missing_schema)
 
     missing_format = json.loads(json.dumps(layered_direct))
     del missing_format["extension"]["managed_model_compatibility"][0]["format"]

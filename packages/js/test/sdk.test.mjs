@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   EXTENSION_MANIFEST_SCHEMA,
+  FORMAT_ADAPTER_PROTOCOL_VERSION,
   INFERENCE_CAPABILITIES,
   INFERENCE_EXECUTION_MODES,
   INFERENCE_PROTOCOL_VERSION,
@@ -78,10 +81,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
         version: "1.0.0",
         publisher: "Test",
         license: "MIT",
-        protocol_version: "yoao-format-adapter/v1",
+        protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
         entrypoint: ["sh", "-c", "id"],
         capabilities: ["import"],
-        resource: { memory_mb: 128 },
         extension: {},
       }),
     /shell/,
@@ -96,10 +98,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
         version: "1.0.0",
         publisher: "Test",
         license: "MIT",
-        protocol_version: "yoao-format-adapter/v1",
+        protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
         entrypoint: ["python3", "-c", "print(1)"],
         capabilities: ["import"],
-        resource: { memory_mb: 128 },
         extension: {},
       }),
     /python -c/,
@@ -160,6 +161,9 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
     },
   });
   assert.equal(inferenceContainer.extension_point, "inference");
+  const missingMode = structuredClone(inferenceContainer);
+  delete missingMode.extension.execution_mode;
+  assert.throws(() => validateManifest(missingMode), /execution_mode/);
 
   const inferenceDirect = validateManifest({
     manifest_schema: EXTENSION_MANIFEST_SCHEMA,
@@ -298,9 +302,37 @@ test("validateManifest accepts theme and trainer manifests and rejects shell/sou
       }),
     /extension must be a JSON object/,
   );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+        extension_point: "notification_channel",
+        plugin_id: "legacy.notification.feishu",
+        version: "1.0.0",
+        publisher: "Legacy Publisher",
+        license: "MIT",
+        protocol_version: "yoao-notification-channel/v1",
+        entrypoint: ["python", "-m", "plugin.server"],
+        capabilities: ["deliver", "verify_address"],
+        resource: { memory_mb: 128 },
+        extension: { channel_id: "feishu_dm" },
+      }),
+    /unsupported extension_point: notification_channel/,
+  );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        ...trainerManifest,
+        protocol_version: "yoao-notification-channel/v1",
+      }),
+    /requires protocol_version yoao-trainer\/v1/,
+  );
 });
 
-test("validateManifest accepts format_adapter v1 and v2 manifests and enforces extension rules", () => {
+test("validateManifest accepts format_adapter stdio-v1 manifests and rejects legacy v1/v2", () => {
+  assert.equal(FORMAT_ADAPTER_PROTOCOL_VERSION, "yoao-format-adapter/stdio-v1");
   const longMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   const baseFormatAdapter = {
     manifest_schema: EXTENSION_MANIFEST_SCHEMA,
@@ -310,25 +342,11 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     display_name: "LabelMe JSON",
     publisher: "YOAO Official",
     license: "MIT",
-    entrypoint: ["node", "src/server.mjs"],
+    protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
+    entrypoint: ["python", "-m", "labelme_json.adapter"],
     capabilities: ["import", "export"],
-    resource: { memory_mb: 128 },
   };
-  const validV1Ext = {
-    format_id: "labelme-json",
-    adapter_version: "1.0.0",
-    manifest_version: "1",
-    media_types: ["image"],
-    option_schema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        ignore_unsupported_shapes: { type: "boolean", default: true },
-      },
-    },
-    allowed_egress_hosts: ["api.example.com"],
-  };
-  const validV2Ext = {
+  const validExt = {
     format_id: "labelme-json",
     adapter_version: "2.0.0",
     manifest_version: "1",
@@ -356,39 +374,66 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
       },
       includes_media: false,
     },
-    allowed_egress_hosts: [],
   };
 
-  const v1 = validateManifest({
+  // Valid without resource and without artifact.
+  const stdioManifest = validateManifest({
     ...baseFormatAdapter,
-    version: "1.0.0",
-    protocol_version: "yoao-format-adapter/v1",
-    extension: validV1Ext,
+    extension: validExt,
   });
-  assert.equal(v1.protocol_version, "yoao-format-adapter/v1");
+  assert.equal(stdioManifest.protocol_version, "yoao-format-adapter/stdio-v1");
 
-  const v2 = validateManifest({
+  // Optional resource is accepted when valid, rejected when invalid.
+  const withResource = validateManifest({
     ...baseFormatAdapter,
-    protocol_version: "yoao-format-adapter/v2",
-    extension: validV2Ext,
+    resource: { memory_mb: 256 },
+    extension: validExt,
   });
-  assert.equal(v2.protocol_version, "yoao-format-adapter/v2");
-
+  assert.equal(withResource.resource.memory_mb, 256);
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v3",
-        extension: validV2Ext,
+        resource: { memory_mb: 8 },
+        extension: validExt,
       }),
-    /yoao-format-adapter\/v1 or yoao-format-adapter\/v2/,
+    /memory_mb/,
   );
+
+  // Rejects legacy HTTP v1, v2, and unknown protocols.
+  for (const legacyProtocol of [
+    "yoao-format-adapter/v1",
+    "yoao-format-adapter/v2",
+    "yoao-format-adapter/v3",
+  ]) {
+    assert.throws(
+      () =>
+        validateManifest({
+          ...baseFormatAdapter,
+          protocol_version: legacyProtocol,
+          extension: validExt,
+        }),
+      /yoao-format-adapter\/stdio-v1/,
+    );
+  }
+
+  // Rejects OCI artifact on format_adapter.
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, option_schema: {} },
+        artifact: `ghcr.io/yoao/labelme@sha256:${DIGEST_A}`,
+        extension: validExt,
+      }),
+    /must not carry an OCI artifact/,
+  );
+
+  // Rejects forbidden legacy extension keys.
+  assert.throws(
+    () =>
+      validateManifest({
+        ...baseFormatAdapter,
+        extension: { ...validExt, option_schema: {} },
       }),
     /unexpected key: option_schema/,
   );
@@ -396,18 +441,18 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v1",
-        extension: { ...validV1Ext, import: { accept: [".json"], options: {} } },
+        extension: { ...validExt, allowed_egress_hosts: [] },
       }),
-    /unexpected key: import/,
+    /unexpected key: allowed_egress_hosts/,
   );
+
+  // Capability consistency.
   assert.throws(
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         capabilities: ["export"],
-        extension: validV2Ext,
+        extension: validExt,
       }),
     /requires 'import' capability/,
   );
@@ -415,19 +460,19 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         capabilities: ["import"],
-        extension: validV2Ext,
+        extension: validExt,
       }),
     /requires 'export' capability/,
   );
+
+  // Built-in format_id and group collision checks.
   for (const group of ["yolo", "coco", "png-mask", "mot", "native-json"]) {
     assert.throws(
       () =>
         validateManifest({
           ...baseFormatAdapter,
-          protocol_version: "yoao-format-adapter/v2",
-          extension: { ...validV2Ext, group },
+          extension: { ...validExt, group },
         }),
       /collides with a built-in format group/,
     );
@@ -436,8 +481,7 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, format_id: "coco" },
+        extension: { ...validExt, format_id: "coco" },
       }),
     /collides with a built-in format/,
   );
@@ -445,8 +489,7 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, group: null, group_description: null },
+        extension: { ...validExt, group: null, group_description: null },
       }),
     /require extension\.group/,
   );
@@ -454,9 +497,8 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         extension: {
-          ...validV2Ext,
+          ...validExt,
           import: { accept: ["application/" + "a".repeat(117)], options: {} },
         },
       }),
@@ -466,9 +508,8 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
     () =>
       validateManifest({
         ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
         extension: {
-          ...validV2Ext,
+          ...validExt,
           export: {
             options: {
               type: "object",
@@ -479,15 +520,6 @@ test("validateManifest accepts format_adapter v1 and v2 manifests and enforces e
         },
       }),
     /'overwrite' is reserved/,
-  );
-  assert.throws(
-    () =>
-      validateManifest({
-        ...baseFormatAdapter,
-        protocol_version: "yoao-format-adapter/v2",
-        extension: { ...validV2Ext, allowed_egress_hosts: ["127.0.0.1"] },
-      }),
-    /forbidden egress host/,
   );
 });
 
@@ -816,6 +848,18 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
     },
   });
   assert.equal(uvManifest.extension.execution_mode, "uv_venv");
+  const asset = { path: "models/ocr.bin", size_bytes: 1, sha256: DIGEST_A };
+  const plan = {
+    weights: [{ ...asset, id: "ocr", license: "Apache-2.0", auth_scope: "public",
+      redistributable: true, source_url: "https://example.com/ocr.bin" }],
+    selections: [{ model_id: "ocr-e2e", variants: {}, asset_free: false, assets: [asset] }],
+  };
+  const portable = structuredClone(uvManifest);
+  portable.extension.weight_plan = plan;
+  portable.extension.asset_manifest_sha256 = canonicalJsonDigest(plan);
+  assert.equal(validateManifest(portable).extension.weight_plan.weights[0].path, asset.path);
+  asset.sha256 = DIGEST_B;
+  assert.throws(() => validateManifest(portable), /pinned weight/);
 
   assert.throws(
     () =>
@@ -828,8 +872,6 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
 
   const catalog = validateCatalogArtifacts({
     schema_version: 1,
-    plugin_id: "rapidocr",
-    version: "0.1.0",
     python_version: ">=3.10",
     lockfile: "uv.lock",
     lockfile_sha256: DIGEST_A,
@@ -863,6 +905,45 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   });
   assert.equal(catalog.target_artifacts.length, 2);
 
+  for (const forbidden of [
+    { plugin_id: "rapidocr" },
+    { version: "0.1.0" },
+    { protocol_version: INFERENCE_PROTOCOL_VERSION },
+  ]) {
+    assert.throws(
+      () => validateCatalogArtifacts({ ...catalog, ...forbidden }),
+      /unexpected key/,
+    );
+  }
+
+  assert.throws(
+    () =>
+      validateManifest({
+        plugin_id: "legacy.flat",
+        version: "1.0.0",
+        publisher: "Test",
+        license: "MIT",
+        capabilities: ["inference"],
+        models: [],
+        pools: { models: { cap: 1 } },
+      }),
+    /legacy flat inference manifest/,
+  );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        extension_point: "theme",
+        plugin_id: "missing.schema",
+        version: "1.0.0",
+        publisher: "Test",
+        license: "MIT",
+        protocol_version: "yoao-theme/v1",
+        capabilities: ["dark"],
+      }),
+    /manifest_schema must be/,
+  );
+
   for (const restrictedLic of ["unverified", " proprietary ", " restricted "]) {
     assert.throws(
       () =>
@@ -885,4 +966,26 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   const ep = ["yoao-trainer-ultralytics"];
   assert.equal(trainerEntrypointDigest(ep), canonicalJsonDigest({ entrypoint: ep }));
   assert.throws(() => trainerEntrypointDigest([]), /non-empty array/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yoao-js-cli-"));
+  try {
+    const cliPath = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const legacyPath = path.join(tmpDir, "yoao-plugin.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(uvManifest), "utf8");
+    fs.writeFileSync(legacyPath, JSON.stringify(uvManifest), "utf8");
+
+    const ok = spawnSync(process.execPath, [cliPath, "validate", manifestPath], {
+      encoding: "utf8",
+    });
+    assert.equal(ok.status, 0);
+
+    const rejected = spawnSync(process.execPath, [cliPath, "validate", legacyPath], {
+      encoding: "utf8",
+    });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /yoao-plugin\.json/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

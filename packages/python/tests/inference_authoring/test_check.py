@@ -117,12 +117,8 @@ def test_qualification_runs_selected_script_for_probe_and_server(tmp_path, monke
     monkeypatch.setattr(qualification.httpx, "Client", Client)
     monkeypatch.setattr(qualification, "check_http", lambda *args: {"passed": True})
     monkeypatch.setattr(qualification, "_lifecycle", lifecycle)
-    monkeypatch.setenv("ROUTE_CONTROL_TOKEN", "route-control-secret")
-    monkeypatch.setenv("ROUTE_CONTROL_TOKEN_FILE", "/private/route-token")
     monkeypatch.setenv("ROUTE_REGISTRY_ID", "12345678-1234-4234-8234-123456789abc")
     monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", "/private/yoao-plugin-token")
-    monkeypatch.setenv("AAP_ROUTE_CONTROL_TOKEN_FILE", "/private/retired-route-token")
-    monkeypatch.setenv("AAP_PLUGIN_TOKEN_FILE", "/private/plugin-token")
     monkeypatch.setenv("QUALIFICATION_SENTINEL", "kept")
     report = qualification.qualify_local(tmp_path / "fixtures", "cuda:0", "GPU-123",
                                          tmp_path, tmp_path / "report.json", entrypoint="custom-plugin")
@@ -130,13 +126,11 @@ def test_qualification_runs_selected_script_for_probe_and_server(tmp_path, monke
         ["/env/bin/custom-plugin", "probe"], ["/env/bin/custom-plugin", "qualification-server"]]
     assert "--device" in commands[1] and "--gpu-uuid" in commands[1]
     assert len(environments) == 2
+    assert "YOAO_PLUGIN_TOKEN_FILE" not in environments[0]
+    assert environments[1]["YOAO_PLUGIN_TOKEN_FILE"] != "/private/yoao-plugin-token"
+    assert "--token-file" not in commands[1]
     for environment in environments:
-        assert "ROUTE_CONTROL_TOKEN" not in environment
-        assert "ROUTE_CONTROL_TOKEN_FILE" not in environment
         assert "ROUTE_REGISTRY_ID" not in environment
-        assert "YOAO_PLUGIN_TOKEN_FILE" not in environment
-        assert "AAP_ROUTE_CONTROL_TOKEN_FILE" not in environment
-        assert "AAP_PLUGIN_TOKEN_FILE" not in environment
         assert environment["QUALIFICATION_SENTINEL"] == "kept"
     assert not report["platform_managed_qualified"]
 

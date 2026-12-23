@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across all five extension points (`inference`, `trainer`, `notification_channel`, `format_adapter`, and `theme`). See the [Plugin-SDK repository README](../../README.md) for workspace overview and related repositories.
+Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across all four extension points (`inference`, `trainer`, `format_adapter`, and `theme`). See the [Plugin-SDK repository README](../../README.md) for workspace overview and related repositories.
 
 ## Capabilities
 
@@ -13,9 +13,8 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 - **Protocol models**:
   - `yoao_plugin_sdk.inference`: `yoao-inference/v2` manifest models and capability constants.
   - `yoao_plugin_sdk.trainer`: `yoao-trainer/v1` contract models (`TrainerCapabilitiesV1`, `ValidateConfigResultV1`, `TrainSpecV1`, `TrainEventV1`, `TrainReceiptV1`, `PreviewSpecV1`, `PreviewReportV1`, and related types), atomic file I/O (`digest_file`, `atomic_write_bytes`, `atomic_write_json`, `immutable_copy`, `sync_directory`), structured errors (`TrainerError`, `InputMismatchError`, `NativeConfigurationMismatch`, `NativeRuntimeMismatch`, `DatasetContractError`, `classify_failure`, `sanitize_failure_message`), runtime helpers (`EventEmitter`, `CheckpointSlotStore`, `SUPERVISOR_OWNED_ARTIFACTS`, `build_artifact_entry`, `load_dataset_identity`, `run_with_signal_receipt`), frozen input membership prover (`InputMembership`, `POLICY_DIGEST`), pure-stdlib dataset and lineage checks (`validate_source_lineage`, `validate_frozen_manifest_core`, `validate_sample_files`, `validate_yolo_bbox_label`), strict schema and metric helpers (`validate_value`, `normalized`, `metrics_of`, `hash_source_files`), and the `TrainerPlugin` CLI driver (`run_trainer_cli`, `build_trainer_parser`).
-  - `yoao_plugin_sdk.notification`: `yoao-notification-channel/v1` models (`DeliveryEnvelope`, `DeliverRequest`, `DeliverResult`).
-  - `yoao_plugin_sdk.format_adapter`: `yoao-format-adapter/v1` and `yoao-format-adapter/v2` protocol constants and models (`SetupResponseV1`, `SetupResponseV2`, `FormatAdapterImportSpecV2`, `FormatAdapterExportSpecV2`, `ParsedAnnotation`, `ParsedItem`, `ImportParseResponse`, `ImportParseResponseV2`, `ExportRenderRequest`, `ExportRenderRequestV2`, `ExportFile`, `ExportMediaRef`, `ExportRenderResponse`, `ExportRenderResponseV2`).
-- **Base CLI** (`yoao-plugin`): `version`, `init` (including `--type trainer --example`), `validate`, and `trainer check`.
+  - `yoao_plugin_sdk.format_adapter`: `yoao-format-adapter/stdio-v1` stdio NDJSON runtime (`run_stdio_adapter`, `resolve_confined_path`, `StdioAdapterError`) and protocol models (`FormatAdapterImportSpec`, `FormatAdapterExportSpec`, `ParsedAnnotation`, `ParsedItem`, `ExportTaskRecord`, `ExportFile`, `ExportMediaRef`, `ImportContext`, `ExportContext`).
+- **Base CLI** (`yoao-plugin`): `version`, `init` (including `--type format_adapter` and `--type trainer --example`), `validate`, `format check`, and `trainer check`.
 
 ### Optional extras
 
@@ -24,10 +23,19 @@ Unified Python SDK (`requires-python >= 3.10`) for authoring YOAO plugins across
 - `[mask]` (`yoao_plugin_sdk.inference.mask_utils`): `mask_to_polygon`, `mask_to_multi_polygon`, `mask_to_preview_polygon`, `normalize_coords`, COCO RLE codecs (`encode_coco_rle`, `decode_coco_rle`, `validate_coco_rle`), and prompt adapters.
 - `[qualification]` (`yoao_plugin_sdk.inference.runtime.qualification_http`): ephemeral loopback HTTP client and route-admission helper for local qualification runs.
 - For a managed, weight-free uv installation, call `inference.runtime.uv_qualification.qualify_uv_gpu` at startup. The launcher must start the process in the package root and set `YOAO_PLUGIN_LOCKFILE` to the selected lockfile's relative path. Qualification hashes that file, checks the CUDA device UUID, and measures two pool allocation and release cycles. The lockfile must be a regular file inside the package. No path component may be a symlink. Bind the report's `boot_id` to `ManagedGpuLifecycle`. Inside the serialized, admitted builder, call `verify_model` with a verified model identity and a cold builder before serving that model. This does not qualify an OCI image or replace signed GPU admission.
-- `[notification]`: adds `httpx` for notification channel HTTP servers.
 - `[trainer]` and `[format]`: extension-point extras with no extra runtime dependencies beyond the base package.
 
 `[inference-runtime]` and `[inference]` depend on `yoao-sdk[protocol]` from [YOAO](https://github.com/YOAO-Labs/YOAO). All other extras work standalone without `yoao-sdk`. `yoao-plugin-sdk` never pins PyTorch or TorchVision.
+
+### Direct inference setup
+
+For a flat-layout plugin, package `manifest.json` at `share/<distribution_name>/manifest.json` in the installation prefix. Call `yoao_plugin_sdk.inference.runtime.plugin_manifest_identity(distribution_name, source_root=source_root)` with the directory that contains the plugin module or package. In a source checkout, this directory contains `pyproject.toml` and `manifest.json`.
+
+For an unregistered service, merge `direct_plugin_setup_fields(**identity, pool_topology=pools, runtime_versions=versions, device=device)` into `/setup`. Use `cpu` or `cuda`. Report the same pools in `/health`. For a managed service, use `plugin_service.plugin_setup_fields` instead. Never substitute direct fields after a configuration error.
+
+Keep `YOAO_PLUGIN_TOKEN_FILE` configured for `/setup` and `/predict`. Only supervised `uv_venv` services bound to loopback with an installation ID can omit it. `/health` is public.
+
+To target one process, send `X-YOAO-Direct-Boot-ID` once with the `residency.boot_id` from `/health`. A stale or repeated value, an unavailable lifecycle, or a registry binding returns HTTP 409 before inference. This header does not replace authentication.
 
 ### Performance samples
 
@@ -55,7 +63,6 @@ python -m pip install -e .
 
 # Optional extras
 python -m pip install -e ".[mask]"
-python -m pip install -e ".[notification]"
 python -m pip install -e ".[dev]"
 ```
 
@@ -77,6 +84,10 @@ yoao-plugin validate ./my-trainer-plugin/manifest.json
 python -m pip install --no-deps --no-build-isolation ./my-trainer-plugin
 yoao-plugin trainer check --manifest ./my-trainer-plugin/manifest.json --entrypoint my-trainer-plugin --preview
 
+yoao-plugin init --type format_adapter ./my-format-plugin
+yoao-plugin validate ./my-format-plugin/manifest.json
+yoao-plugin format check ./my-format-plugin
+
 # Generate the runnable CPU color-region detection demo (running it requires [inference])
 yoao-plugin init --type inference --example ./my-detector-plugin
 ```
@@ -94,8 +105,8 @@ yoao-plugin build --help
 From `packages/python`:
 
 ```sh
-# Core and trainer SDK tests (base + [dev])
-python -m pytest tests/test_sdk.py tests/trainer
+# Core, format adapter, and trainer SDK tests (base + [dev])
+python -m pytest tests/test_sdk.py tests/test_format_adapter_sdk.py tests/trainer
 
 # Mask utilities tests ([mask,dev])
 python -m pytest --import-mode=importlib tests/mask_utils

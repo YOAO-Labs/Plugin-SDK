@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -19,23 +20,19 @@ from pydantic import (
 
 from yoao_plugin_sdk._validators import (
     _validate_printable_text,
-    validate_egress_host,
     validate_homepage,
 )
 from yoao_plugin_sdk.format_adapter import (
-    FORMAT_ADAPTER_PROTOCOL_V1,
-    FORMAT_ADAPTER_PROTOCOL_V2,
-    FormatAdapterExportSpecV2,
-    FormatAdapterImportSpecV2,
+    FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
+    FormatAdapterExportSpec,
+    FormatAdapterImportSpec,
     _validate_format_id,
     _validate_group_id,
-    _validate_option_schema,
 )
 
 EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1"
 EXTENSION_POINTS = (
     "inference",
-    "notification_channel",
     "format_adapter",
     "trainer",
     "theme",
@@ -84,19 +81,29 @@ OCI_DIGEST_PATTERN = re.compile(
 SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 ENTRYPOINT_HEAD_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "fish"})
+_LEGACY_FLAT_INFERENCE_KEYS = frozenset(
+    {
+        "models",
+        "pools",
+        "compute",
+        "sdk_compatibility",
+        "asset_manifest_sha256",
+        "allowed_asset_sources",
+        "managed_model_compatibility",
+        "execution_mode",
+    }
+)
 _MAX_MANIFEST_BYTES = 65536
 
 _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
     "inference": (INFERENCE_PROTOCOL_VERSION,),
-    "notification_channel": ("yoao-notification-channel/v1",),
-    "format_adapter": (FORMAT_ADAPTER_PROTOCOL_V1, FORMAT_ADAPTER_PROTOCOL_V2),
+    "format_adapter": (FORMAT_ADAPTER_PROTOCOL_STDIO_V1,),
     "trainer": ("yoao-trainer/v1",),
     "theme": ("yoao-theme/v1",),
 }
 
 _CAPABILITIES_BY_POINT: dict[str, frozenset[str]] = {
     "inference": frozenset(INFERENCE_CAPABILITIES),
-    "notification_channel": frozenset({"deliver", "verify_address"}),
     "format_adapter": frozenset({"import", "export"}),
     "trainer": frozenset({"train", "evaluate", "preview", "export_weights"}),
     "theme": frozenset({"light", "dark", "theme.light", "theme.dark", "wcag-aa"}),
@@ -378,8 +385,6 @@ class CatalogArtifactsManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    plugin_id: StrictStr = Field(min_length=1, max_length=128)
-    version: StrictStr = Field(min_length=1, max_length=128)
     python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
     lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
     lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -389,18 +394,6 @@ class CatalogArtifactsManifestV1(BaseModel):
     weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
     target_artifacts: list[CatalogTargetArtifactV1] = Field(min_length=1, max_length=64)
 
-    @field_validator("plugin_id")
-    @classmethod
-    def _validate_plugin_id(cls, value: str) -> str:
-        if not PLUGIN_ID_PATTERN.fullmatch(value):
-            raise ValueError("plugin_id must match ^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
-        return value
-
-    @field_validator("version")
-    @classmethod
-    def _validate_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=128, label="version")
-
     @field_validator("python_version")
     @classmethod
     def _validate_python_version(cls, value: str | None) -> str | None:
@@ -409,6 +402,16 @@ class CatalogArtifactsManifestV1(BaseModel):
             if value is None
             else _validate_printable_text(value, max_length=64, label="python_version")
         )
+
+    @field_validator("artifact")
+    @classmethod
+    def _validate_artifact_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _validate_printable_text(value, max_length=512, label="artifact")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("artifact must not contain whitespace")
+        return cleaned
 
     @field_validator("lockfile")
     @classmethod
@@ -420,8 +423,19 @@ class CatalogArtifactsManifestV1(BaseModel):
     def _validate_entrypoint(cls, value: list[str] | None) -> list[str] | None:
         return None if value is None else validate_entrypoint(value)
 
+    @field_validator("models")
+    @classmethod
+    def _validate_models(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value):
+            raise ValueError("models must contain nonempty canonical strings")
+        if len(value) != len(set(value)):
+            raise ValueError("models must not contain duplicates")
+        return value
+
     @model_validator(mode="after")
     def _validate_matrix(self) -> CatalogArtifactsManifestV1:
+        if self.lockfile_sha256 is not None and self.lockfile is None:
+            raise ValueError("lockfile_sha256 requires lockfile")
         if len({w.path for w in self.weights}) != len(self.weights):
             raise ValueError("weights paths must be unique")
         seen_targets: set[tuple[str, str, str, str, str | None]] = set()
@@ -454,7 +468,7 @@ class CatalogArtifactsManifestV1(BaseModel):
 class InferenceExtensionV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    execution_mode: Literal["container", "direct", "uv_venv"] = "container"
+    execution_mode: Literal["container", "direct", "uv_venv"]
     models: list[InferenceModelCapabilityV1] = Field(min_length=1, max_length=128)
     pools: dict[str, InferencePoolTopologyV1] = Field(min_length=1, max_length=128)
     compute: InferenceComputeV1
@@ -497,54 +511,8 @@ class InferenceExtensionV1(BaseModel):
         return self
 
 
-class FormatAdapterExtensionV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    format_id: StrictStr
-    adapter_version: StrictStr = Field(min_length=1, max_length=64)
-    manifest_version: StrictStr = Field(default="1", min_length=1, max_length=32)
-    media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
-    option_schema: dict[str, Any] = Field(default_factory=dict)
-    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
-
-    @field_validator("format_id")
-    @classmethod
-    def _validate_format_id_field(cls, value: str) -> str:
-        return _validate_format_id(value)
-
-    @field_validator("adapter_version")
-    @classmethod
-    def _validate_adapter_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=64, label="adapter_version")
-
-    @field_validator("manifest_version")
-    @classmethod
-    def _validate_manifest_version(cls, value: str) -> str:
-        return _validate_printable_text(value, max_length=32, label="manifest_version")
-
-    @field_validator("media_types")
-    @classmethod
-    def _validate_media_types(cls, value: list[str]) -> list[str]:
-        if len(set(value)) != len(value):
-            raise ValueError("media_types must not contain duplicates")
-        return value
-
-    @field_validator("option_schema")
-    @classmethod
-    def _validate_option_schema_field(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return _validate_option_schema(value)
-
-    @field_validator("allowed_egress_hosts")
-    @classmethod
-    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
-        cleaned = [validate_egress_host(host) for host in value]
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("allowed_egress_hosts must not contain duplicates")
-        return cleaned
-
-
-class FormatAdapterExtensionV2(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class FormatAdapterExtensionStdioV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     format_id: StrictStr
     adapter_version: StrictStr = Field(min_length=1, max_length=64)
@@ -553,9 +521,8 @@ class FormatAdapterExtensionV2(BaseModel):
     group_label: StrictStr | None = None
     group_description: StrictStr | None = None
     media_types: list[Literal["image", "video", "lidar"]] = Field(min_length=1, max_length=3)
-    import_spec: FormatAdapterImportSpecV2 | None = Field(default=None, alias="import")
-    export_spec: FormatAdapterExportSpecV2 | None = Field(default=None, alias="export")
-    allowed_egress_hosts: list[StrictStr] = Field(default_factory=list, max_length=32)
+    import_spec: FormatAdapterImportSpec | None = Field(default=None, alias="import")
+    export_spec: FormatAdapterExportSpec | None = Field(default=None, alias="export")
 
     @field_validator("format_id")
     @classmethod
@@ -602,16 +569,8 @@ class FormatAdapterExtensionV2(BaseModel):
             raise ValueError("media_types must not contain duplicates")
         return value
 
-    @field_validator("allowed_egress_hosts")
-    @classmethod
-    def _validate_egress_hosts(cls, value: list[str]) -> list[str]:
-        cleaned = [validate_egress_host(host) for host in value]
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("allowed_egress_hosts must not contain duplicates")
-        return cleaned
-
     @model_validator(mode="after")
-    def _validate_group_fields(self) -> FormatAdapterExtensionV2:
+    def _validate_group_fields(self) -> FormatAdapterExtensionStdioV1:
         if self.group is None and (
             self.group_label is not None or self.group_description is not None
         ):
@@ -619,12 +578,127 @@ class FormatAdapterExtensionV2(BaseModel):
         return self
 
 
+class _WeightPlanAssetV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(gt=0, strict=True)
+    path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _canonical_path(self) -> _WeightPlanAssetV1:
+        path = PurePosixPath(self.path)
+        if (
+            "\\" in self.path
+            or "\x00" in self.path
+            or path.is_absolute()
+            or any(part in {"", ".", ".."} for part in self.path.split("/"))
+            or str(path) != self.path
+        ):
+            raise ValueError("asset path must be canonical and data-directory relative")
+        return self
+
+
+class _WeightPlanEntryV1(_WeightPlanAssetV1):
+    id: StrictStr = Field(min_length=1, max_length=256)
+    license: StrictStr = Field(min_length=1, max_length=128)
+    auth_scope: StrictStr = Field(min_length=1, max_length=128)
+    redistributable: StrictBool
+    license_terms: StrictStr | None = Field(default=None, max_length=2048)
+    source_url: StrictStr = Field(min_length=1, max_length=2048)
+    acquisition_instructions: StrictStr | None = Field(default=None, max_length=2048)
+
+    def as_asset(self) -> _WeightPlanAssetV1:
+        return _WeightPlanAssetV1(
+            path=self.path, size_bytes=self.size_bytes, sha256=self.sha256
+        )
+
+
+class _WeightPlanSelectionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_id: StrictStr = Field(min_length=1, max_length=128)
+    variants: dict[StrictStr, StrictStr]
+    asset_free: StrictBool
+    assets: list[_WeightPlanAssetV1]
+
+    @model_validator(mode="after")
+    def _validate_selection(self) -> _WeightPlanSelectionV1:
+        strings = [self.model_id, *self.variants.keys(), *self.variants.values()]
+        if any(not item or item.strip() != item for item in strings):
+            raise ValueError("model and variant strings must be canonical")
+        if self.asset_free != (not self.assets):
+            raise ValueError(
+                "asset-free selection must contain no assets and vice versa"
+            )
+        if len({item.path for item in self.assets}) != len(self.assets):
+            raise ValueError("duplicate asset path")
+        return self
+
+
+class _WeightPlanV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    weights: list[_WeightPlanEntryV1] = Field(min_length=1, max_length=512)
+    selections: list[_WeightPlanSelectionV1] = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _validate_inventory(self) -> _WeightPlanV1:
+        inventory = {w.path: w.as_asset() for w in self.weights}
+        if len(inventory) != len(self.weights) or len(
+            {w.id for w in self.weights}
+        ) != len(self.weights):
+            raise ValueError("duplicate weight path or id")
+        for weight in self.weights:
+            if not weight.path.startswith("models/"):
+                raise ValueError("weights must reside under models/")
+        keys = [
+            (item.model_id, tuple(sorted(item.variants.items())))
+            for item in self.selections
+        ]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate model selection")
+        referenced: set[str] = set()
+        for selection in self.selections:
+            if selection.asset_free:
+                raise ValueError("weight plan selections must reference weights")
+            for asset in selection.assets:
+                if inventory.get(asset.path) != asset:
+                    raise ValueError("selection does not match pinned weight")
+                referenced.add(asset.path)
+        if referenced != inventory.keys():
+            raise ValueError("unreferenced weight")
+        return self
+
+    def asset_manifest_sha256(self) -> str:
+        canonical = json.dumps(
+            self.model_dump(mode="json", exclude_none=True),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        return hashlib.sha256(canonical).hexdigest()
+
+
 class ExtensionManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_flat_manifest(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if _LEGACY_FLAT_INFERENCE_KEYS & set(data):
+                raise ValueError(
+                    "legacy flat inference manifest is unsupported; use layered yoao-extension-manifest/v1 (manifest.json)"
+                )
+            if data.get("manifest_schema") != EXTENSION_MANIFEST_SCHEMA:
+                raise ValueError(
+                    f"manifest_schema must be {EXTENSION_MANIFEST_SCHEMA!r}"
+                )
+        return data
+
     manifest_schema: Literal["yoao-extension-manifest/v1"]
     extension_point: Literal[
-        "inference", "notification_channel", "format_adapter", "trainer", "theme"
+        "inference", "format_adapter", "trainer", "theme"
     ]
     plugin_id: StrictStr = Field(min_length=1, max_length=128)
     version: StrictStr = Field(min_length=1, max_length=128)
@@ -721,7 +795,23 @@ class ExtensionManifestV1(BaseModel):
         if self.extension_point == "inference":
             if "inference" not in self.capabilities:
                 raise ValueError("inference manifest must include 'inference' capability")
-            parsed_ext = InferenceExtensionV1.model_validate(self.extension)
+            if "weight_plan" in self.extension:
+                extension = dict(self.extension)
+                plan = _WeightPlanV1.model_validate(extension.pop("weight_plan"))
+                parsed_ext = InferenceExtensionV1.model_validate(extension)
+                if (
+                    parsed_ext.execution_mode != "uv_venv"
+                    or parsed_ext.asset_manifest_sha256 != plan.asset_manifest_sha256()
+                ):
+                    raise ValueError("weight plan requires a matching uv asset manifest digest")
+                if "weights" in extension:
+                    raise ValueError("weight_plan and weights cannot both be declared")
+                if {selection.model_id for selection in plan.selections} != {
+                    model.id for model in parsed_ext.models
+                }:
+                    raise ValueError("weight plan does not cover the declared models")
+            else:
+                parsed_ext = InferenceExtensionV1.model_validate(self.extension)
             if ("managed_models" in self.capabilities) != bool(
                 parsed_ext.managed_model_compatibility
             ):
@@ -772,17 +862,17 @@ class ExtensionManifestV1(BaseModel):
         elif self.extension_point == "format_adapter":
             if not self.entrypoint:
                 raise ValueError("format_adapter manifest requires entrypoint")
-            if self.resource is None:
-                raise ValueError("format_adapter manifest requires resource.memory_mb")
-            if self.protocol_version == FORMAT_ADAPTER_PROTOCOL_V1:
-                FormatAdapterExtensionV1.model_validate(self.extension)
-            else:
-                parsed_format_ext = FormatAdapterExtensionV2.model_validate(self.extension)
-                if parsed_format_ext.import_spec is not None and "import" not in self.capabilities:
-                    raise ValueError("format_adapter extension.import requires 'import' capability")
-                if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
-                    raise ValueError("format_adapter extension.export requires 'export' capability")
-        elif self.extension_point != "theme":
+            if self.artifact is not None:
+                raise ValueError("format_adapter manifest must not carry an OCI artifact")
+            parsed_format_ext = FormatAdapterExtensionStdioV1.model_validate(self.extension)
+            if parsed_format_ext.import_spec is not None and "import" not in self.capabilities:
+                raise ValueError("format_adapter extension.import requires 'import' capability")
+            if parsed_format_ext.export_spec is not None and "export" not in self.capabilities:
+                raise ValueError("format_adapter extension.export requires 'export' capability")
+        elif self.extension_point == "theme":
+            if self.artifact is not None:
+                raise ValueError("theme manifest must not carry an OCI artifact")
+        else:
             if not self.entrypoint:
                 raise ValueError(f"{self.extension_point} manifest requires entrypoint")
             if self.resource is None:
@@ -792,6 +882,8 @@ class ExtensionManifestV1(BaseModel):
     def bind_artifact(self, digest_ref: str) -> ExtensionManifestV1:
         if self.artifact is not None:
             raise ValueError("image manifest must not embed artifact before installation")
+        if self.extension_point in {"format_adapter", "theme"}:
+            raise ValueError(f"{self.extension_point} manifest cannot bind an OCI artifact")
         if (
             self.extension_point == "inference"
             and self.extension.get("execution_mode") in {"direct", "uv_venv"}
@@ -808,7 +900,12 @@ def validate_manifest_dict(payload: dict[str, Any]) -> ExtensionManifestV1:
 
 
 def load_manifest_file(path: str | Path) -> ExtensionManifestV1:
-    raw = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    target = Path(path)
+    if target.name == "yoao-plugin.json":
+        raise ValueError(
+            "legacy yoao-plugin.json is unsupported; use manifest.json with yoao-extension-manifest/v1"
+        )
+    raw = _loads_strict_json(target.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("manifest must be a JSON object")
     return validate_manifest_dict(raw)

@@ -124,7 +124,7 @@ class NvmlPerfHudCollector:
       is rolled back immediately inside ``except`` and state transitions to
       ``CollectorState.UNAVAILABLE``.
     - Device binding resolves explicit ``gpu_uuid``, then ``YOAO_PLUGIN_GPU_UUID``,
-      then ``AAP_PLUGIN_GPU_UUID``, falling back to ``gpu_index``.
+      falling back to ``gpu_index``.
     """
 
     def __init__(
@@ -142,9 +142,7 @@ class NvmlPerfHudCollector:
             raise ValueError("gpu_index must be a non-negative integer")
         env = os.environ if environ is None else environ
         resolved_uuid = (
-            gpu_uuid
-            if gpu_uuid is not None
-            else (env.get("YOAO_PLUGIN_GPU_UUID") or env.get("AAP_PLUGIN_GPU_UUID"))
+            gpu_uuid if gpu_uuid is not None else env.get("YOAO_PLUGIN_GPU_UUID")
         )
         cleaned_uuid = resolved_uuid.strip() if isinstance(resolved_uuid, str) else ""
         self._gpu_index = gpu_index

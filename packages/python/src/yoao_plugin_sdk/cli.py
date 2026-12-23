@@ -16,33 +16,6 @@ from yoao_plugin_sdk.manifest import (
 
 def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
     slug = name.strip().lower().replace("_", "-")
-    if extension_point == "notification_channel":
-        return {
-            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
-            "extension_point": "notification_channel",
-            "plugin_id": f"custom.notification.{slug}",
-            "version": "0.1.0",
-            "display_name": name,
-            "description": f"Custom YOAO notification channel plugin ({name}).",
-            "publisher": "Custom Publisher",
-            "license": "MIT",
-            "protocol_version": "yoao-notification-channel/v1",
-            "entrypoint": ["python", "-m", "plugin.server"],
-            "capabilities": ["deliver", "verify_address"],
-            "resource": {"memory_mb": 128},
-            "extension": {
-                "channel_id": slug.replace("-", "_"),
-                "address_schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["recipient_id"],
-                    "properties": {
-                        "recipient_id": {"type": "string", "minLength": 1, "maxLength": 128}
-                    },
-                },
-                "allowed_egress_hosts": [],
-            },
-        }
     if extension_point == "format_adapter":
         return {
             "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
@@ -50,13 +23,12 @@ def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
             "plugin_id": f"custom.format.{slug}",
             "version": "0.1.0",
             "display_name": name,
-            "description": f"Custom YOAO format adapter plugin ({name}).",
+            "description": f"Custom YOAO stdio format adapter plugin ({name}).",
             "publisher": "Custom Publisher",
             "license": "MIT",
-            "protocol_version": "yoao-format-adapter/v2",
-            "entrypoint": ["python", "-m", "plugin.server"],
+            "protocol_version": "yoao-format-adapter/stdio-v1",
+            "entrypoint": ["python", "-m", f"{slug.replace('-', '_')}.adapter"],
             "capabilities": ["import", "export"],
-            "resource": {"memory_mb": 256},
             "extension": {
                 "format_id": slug,
                 "adapter_version": "0.1.0",
@@ -64,7 +36,6 @@ def _template_manifest(extension_point: str, name: str) -> dict[str, Any]:
                 "media_types": ["image"],
                 "import": {"accept": [".json"], "options": {}},
                 "export": {"options": {}, "includes_media": False},
-                "allowed_egress_hosts": [],
             },
         }
     if extension_point == "trainer":
@@ -166,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="yoao-plugin",
         description=(
-            "Universal YOAO plugin CLI (version, validate, init, trainer) plus inference "
+            "Universal YOAO plugin CLI (version, validate, init, format, trainer) plus inference "
             "authoring commands (dev, check, build)."
         ),
     )
@@ -188,10 +159,36 @@ def main(argv: list[str] | None = None) -> int:
         "--example",
         action="store_true",
         help=(
-            "Scaffold a runnable CPU example package (supported for inference and trainer)."
+            "Scaffold a runnable example package (supported for format_adapter, inference, and trainer)."
         ),
     )
     init_p.add_argument("target_dir", type=Path)
+
+    format_p = sub.add_parser(
+        "format", help="Format adapter plugin verification tools (yoao-format-adapter/stdio-v1)"
+    )
+    format_sub = format_p.add_subparsers(dest="format_command", required=True)
+    format_check_p = format_sub.add_parser(
+        "check",
+        help="Verify a yoao-format-adapter/stdio-v1 plugin package via stdio subprocess probes.",
+    )
+    format_check_p.add_argument(
+        "package_dir",
+        type=Path,
+        help="Directory containing manifest.json and the format adapter package.",
+    )
+    format_check_p.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Per-probe subprocess timeout in seconds (default: 15.0).",
+    )
+    format_check_p.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Optional path to write the JSON check report.",
+    )
 
     trainer_p = sub.add_parser("trainer", help="Trainer plugin verification tools (yoao-trainer/v1)")
     trainer_sub = trainer_p.add_subparsers(dest="trainer_command", required=True)
@@ -267,6 +264,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "format" and args.format_command == "check":
+        import math
+
+        from yoao_plugin_sdk.format_adapter.check import check_format_adapter_package
+
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            print(
+                f"Invalid --timeout value {args.timeout!r}: must be a finite positive number",
+                file=sys.stderr,
+            )
+            return 2
+
+        report = check_format_adapter_package(
+            args.package_dir,
+            timeout_seconds=float(args.timeout),
+        )
+        encoded = json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
+        if args.report is not None:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(encoded, encoding="utf-8")
+        sys.stdout.write(encoded)
+        sys.stdout.flush()
+        return 0 if report.passed else 1
+
     if args.command == "trainer" and args.trainer_command == "check":
         import math
         import shlex
@@ -320,6 +341,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         target: Path = args.target_dir
+        if args.extension_point == "format_adapter":
+            from yoao_plugin_sdk.format_adapter._scaffold import init_format_adapter_project
+
+            try:
+                init_format_adapter_project(target)
+            except FileExistsError:
+                print(f"Refusing to overwrite existing directory {target}", file=sys.stderr)
+                return 1
+            print(f"Scaffolded format_adapter plugin at {target}")
+            return 0
         if args.example and args.extension_point == "trainer":
             from yoao_plugin_sdk.trainer._scaffold import init_trainer_example
 

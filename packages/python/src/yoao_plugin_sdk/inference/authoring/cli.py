@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -19,16 +20,12 @@ import httpx
 
 from yoao_plugin_sdk._process_group import _ManagedProcessGroup
 from yoao_plugin_sdk.inference._scaffold import init_project
-from yoao_plugin_sdk.inference.runtime.environment import migrated_value
 
 from .child_environment import isolated_provider_environment
 
 
 def dev_server(args) -> None:
     """Warm an installed detection provider on loopback without host authority."""
-    token = args.token_file.read_text(encoding="utf-8").strip()
-    if len(token) < 32:
-        raise ValueError("token file must contain at least 32 characters")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.entrypoint):
         raise ValueError("--entrypoint must name an installed console script")
     executable = shutil.which(args.entrypoint)
@@ -43,11 +40,15 @@ def dev_server(args) -> None:
     if any(value.split("=", 1)[0] in reserved for value in extra):
         raise ValueError("provider arguments cannot override development host, port, token or device")
     command = [executable, "serve", "--device", args.device,
-               "--token-file", str(args.token_file.resolve()),
                "--host", "127.0.0.1", "--port", str(args.port), *extra]
     with tempfile.TemporaryDirectory(prefix="yoao-inference-dev-") as state:
         environment = isolated_provider_environment(os.environ)
         environment["YOAO_PLUGIN_DATA_DIR"] = state
+        token = secrets.token_urlsafe(40)
+        token_file = Path(state) / "token"
+        token_file.touch(mode=0o600)
+        token_file.write_text(token, encoding="ascii")
+        environment["YOAO_PLUGIN_TOKEN_FILE"] = str(token_file)
         process = subprocess.Popen(
             command,
             env=environment,
@@ -99,7 +100,6 @@ def main(argv: list[str] | None = None) -> None:
     dev = commands.add_parser("dev")
     dev.add_argument("--entrypoint", required=True)
     dev.add_argument("--device", required=True)
-    dev.add_argument("--token-file", type=Path, required=True)
     dev.add_argument("--port", type=int, default=8000)
     dev.add_argument("serve_args", nargs=argparse.REMAINDER,
                      help="Provider-specific serve arguments after --")
@@ -177,12 +177,10 @@ def main(argv: list[str] | None = None) -> None:
                     raise ValueError(
                         "GPU qualification options require --qualify-local"
                     )
+                from ..runtime.plugin_service import load_plugin_token
                 from .check import check_http
 
-                plugin_token = (
-                    migrated_value(os.environ, "YOAO_PLUGIN_TOKEN", "AAP_PLUGIN_TOKEN")
-                    or ""
-                )
+                plugin_token = load_plugin_token() if "YOAO_PLUGIN_TOKEN_FILE" in os.environ else None
                 report = check_http(args.url, plugin_token, args.fixtures)
                 if args.report:
                     args.report.write_text(

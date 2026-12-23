@@ -197,10 +197,11 @@ def qualify_local(fixtures: Path, device: str, gpu_uuid: str, asset_dir: Path, r
         port = _port()
         url = f"http://127.0.0.1:{port}"
         command = [executable, "qualification-server", "--device", device,
-                   "--gpu-uuid", gpu_uuid, "--asset-dir", str(asset_dir), "--token-file", str(token_file),
+                   "--gpu-uuid", gpu_uuid, "--asset-dir", str(asset_dir),
                    "--keyring-file", str(keyring), "--registry", registry, "--resource", resource, "--port", str(port)]
         with (root / "server.log").open("w+") as log:
             environment = isolated_provider_environment(os.environ)
+            environment["YOAO_PLUGIN_TOKEN_FILE"] = str(token_file)
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=environment)
             group = _ManagedProcessGroup(process, new_session=True)
             try:
