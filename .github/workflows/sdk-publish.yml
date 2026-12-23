@@ -14,7 +14,7 @@ on:
         default: ""
         type: string
       tag_name:
-        description: "Release tag (blank defaults to inference-sdk-<12-char-sha>)"
+        description: "Release tag (blank defaults to v<plugin-sdk-ver> or v<plugin-sdk-ver>-rc.<YYYYMMDD>)"
         required: false
         default: ""
         type: string
@@ -40,7 +40,10 @@ jobs:
     outputs:
       yoao-sha: ${{ steps.meta.outputs.yoao-sha }}
       sdk-sha: ${{ steps.meta.outputs.sdk-sha }}
-      tag-name: ${{ steps.meta.outputs.tag-name }}
+      yoao-sdk-version: ${{ steps.build.outputs.yoao-sdk-version }}
+      plugin-sdk-version: ${{ steps.build.outputs.plugin-sdk-version }}
+      tag-name: ${{ steps.build.outputs.tag-name }}
+      release-title: ${{ steps.build.outputs.release-title }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - name: Checkout Plugin-SDK
@@ -70,25 +73,20 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Resolve exact source commits and release tag
+      - name: Resolve exact source commits
         id: meta
-        env:
-          INPUT_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
           yoao_sha=$(git -C _sources/YOAO rev-parse --verify HEAD^{commit})
           sdk_sha=$(git -C _sources/Plugin-SDK rev-parse --verify HEAD^{commit})
-          tag="${INPUT_TAG:-inference-sdk-${sdk_sha:0:12}}"
-          if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Invalid release tag: $tag"
-            exit 1
-          fi
           echo "yoao-sha=$yoao_sha" >> "$GITHUB_OUTPUT"
           echo "sdk-sha=$sdk_sha" >> "$GITHUB_OUTPUT"
-          echo "tag-name=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Build paired Python wheels and JS tarball
         id: build
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/sdk-release"
@@ -100,7 +98,35 @@ jobs:
           (cd _sources/Plugin-SDK/packages/js && npm pack --pack-destination "$out")
           (cd "$out" && sha256sum manifest.json *.whl *.tgz | sort -k2 > SHA256SUMS)
           manifest_sha=$(sha256sum "$out/manifest.json" | awk '{print $1}')
+          yoao_ver=$(python -c 'import json, sys; items = {f["name"]: f["version"] for f in json.load(open(sys.argv[1]))["files"]}; print(items["yoao-sdk"])' "$out/manifest.json")
+          plugin_ver=$(python -c 'import json, sys; items = {f["name"]: f["version"] for f in json.load(open(sys.argv[1]))["files"]}; print(items["yoao-plugin-sdk"])' "$out/manifest.json")
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$IS_PRERELEASE" = "true" ]; then
+            base="v${plugin_ver}-rc.$(date -u +%Y%m%d)"
+            tag="$base"
+            suffix=2
+            while git -C _sources/Plugin-SDK rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; do
+              tag="${base}.${suffix}"
+              suffix=$((suffix + 1))
+            done
+          else
+            tag="v${plugin_ver}"
+          fi
+          if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release tag: $tag"
+            exit 1
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            title="YOAO Plugin SDK v${plugin_ver}（配套 yoao-sdk ${yoao_ver}，预发布）"
+          else
+            title="YOAO Plugin SDK v${plugin_ver}（配套 yoao-sdk ${yoao_ver}）"
+          fi
           echo "manifest-sha256=$manifest_sha" >> "$GITHUB_OUTPUT"
+          echo "yoao-sdk-version=$yoao_ver" >> "$GITHUB_OUTPUT"
+          echo "plugin-sdk-version=$plugin_ver" >> "$GITHUB_OUTPUT"
+          echo "tag-name=$tag" >> "$GITHUB_OUTPUT"
+          echo "release-title=$title" >> "$GITHUB_OUTPUT"
           cat "$out/SHA256SUMS"
 
       - name: Verify Python wheels and JS tarball outside checkout
@@ -138,10 +164,10 @@ jobs:
       - name: Write build summary
         run: |
           {
-            echo "## SDK Release Bundle (${{ steps.meta.outputs.tag-name }})"
+            echo "## ${{ steps.build.outputs.release-title }} (\`${{ steps.build.outputs.tag-name }}\`)"
             echo ""
-            echo "- YOAO revision: \`${{ steps.meta.outputs.yoao-sha }}\`"
-            echo "- Plugin-SDK revision: \`${{ steps.meta.outputs.sdk-sha }}\`"
+            echo "- \`yoao-plugin-sdk\`: \`${{ steps.build.outputs.plugin-sdk-version }}\` (Plugin-SDK \`${{ steps.meta.outputs.sdk-sha }}\`)"
+            echo "- \`yoao-sdk\`: \`${{ steps.build.outputs.yoao-sdk-version }}\` (YOAO \`${{ steps.meta.outputs.yoao-sha }}\`)"
             echo "- \`manifest.json\` SHA-256: \`${{ steps.build.outputs.manifest-sha256 }}\`"
             echo "- Publish release: \`${{ inputs.publish_release }}\`"
             echo ""
@@ -153,7 +179,7 @@ jobs:
       - name: Upload verified release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: sdk-release-${{ steps.meta.outputs.tag-name }}
+          name: sdk-release-${{ steps.build.outputs.tag-name }}
           path: ${{ runner.temp }}/sdk-release/
           if-no-files-found: error
           retention-days: 7
@@ -180,6 +206,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build-and-verify.outputs.tag-name }}
+          RELEASE_TITLE: ${{ needs.build-and-verify.outputs.release-title }}
+          YOAO_VER: ${{ needs.build-and-verify.outputs.yoao-sdk-version }}
+          PLUGIN_VER: ${{ needs.build-and-verify.outputs.plugin-sdk-version }}
           YOAO_SHA: ${{ needs.build-and-verify.outputs.yoao-sha }}
           SDK_SHA: ${{ needs.build-and-verify.outputs.sdk-sha }}
           MANIFEST_SHA: ${{ needs.build-and-verify.outputs.manifest-sha256 }}
@@ -192,14 +221,20 @@ jobs:
             echo "::error::Release $TAG already exists; refuse to overwrite immutable release."
             exit 1
           fi
-          flags=(--repo "$GITHUB_REPOSITORY" --target "$SDK_SHA")
+          flags=(--repo "$GITHUB_REPOSITORY" --target "$SDK_SHA" --title "$RELEASE_TITLE")
           if [ "$IS_PRERELEASE" = "true" ]; then
-            flags+=(--prerelease --title "Inference SDK pair ${SDK_SHA:0:12} (pre-release)")
+            flags+=(--prerelease)
           else
-            flags+=(--latest --title "Inference SDK pair ${SDK_SHA:0:12}")
+            flags+=(--latest)
           fi
+          notes=$(printf '%s\n' \
+            "配对发布的推理插件 SDK 产物（Python wheels + \`manifest.json\` + JS SDK）。" \
+            "" \
+            "- **yoao-plugin-sdk**：\`$PLUGIN_VER\`（Plugin-SDK \`$SDK_SHA\`）" \
+            "- **yoao-sdk**：\`$YOAO_VER\`（YOAO \`$YOAO_SHA\`）" \
+            "- **Manifest SHA-256**：\`$MANIFEST_SHA\`")
           gh release create "$TAG" "${flags[@]}" \
-            --notes "Paired SDK release from YOAO \`$YOAO_SHA\` and Plugin-SDK \`$SDK_SHA\`. Manifest SHA-256: \`$MANIFEST_SHA\`." \
+            --notes "$notes" \
             manifest.json SHA256SUMS *.whl *.tgz
 
           mkdir -p "$RUNNER_TEMP/readback"
