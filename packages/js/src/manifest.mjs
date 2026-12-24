@@ -4,6 +4,9 @@ export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION = "2.0";
 export const FORMAT_ADAPTER_PROTOCOL_VERSION = "yoao-format-adapter/stdio-v1";
+export const ALLOWED_ICON_EXTENSIONS = Object.freeze([".png", ".webp", ".svg"]);
+export const MAX_ICON_BYTES = 65536;
+const ALLOWED_ICON_EXTENSION_SET = new Set(ALLOWED_ICON_EXTENSIONS);
 
 export const INFERENCE_EXECUTION_MODES = Object.freeze(["container", "direct", "uv_venv"]);
 export const TARGET_OS_VALUES = Object.freeze(["linux", "darwin", "windows"]);
@@ -450,6 +453,43 @@ function validateSafeRelativePath(value, label, maxLength = 255) {
   ) {
     throw new Error(`${label} must be a canonical relative POSIX path without traversal`);
   }
+}
+
+export function validateSafeIconPath(value, fieldName = "icon", maxLength = 128) {
+  validatePrintableText(value, maxLength, fieldName);
+  if (
+    value !== value.trim() ||
+    value.includes("\\") ||
+    value.includes(":") ||
+    value.includes("?") ||
+    value.includes("#") ||
+    value.startsWith("/") ||
+    value.startsWith("~") ||
+    value.endsWith("/")
+  ) {
+    throw new Error(
+      `${fieldName} must be a canonical relative POSIX path without scheme, query, fragment, or traversal`,
+    );
+  }
+  const parts = value.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) {
+    throw new Error(`${fieldName} must be a canonical relative POSIX path without traversal`);
+  }
+  const filename = parts[parts.length - 1];
+  const dotIndex = filename.lastIndexOf(".");
+  if (dotIndex <= 0) {
+    throw new Error(
+      `${fieldName} must have a non-empty filename stem and .png, .webp, or .svg extension`,
+    );
+  }
+  const stem = filename.slice(0, dotIndex);
+  const suffix = filename.slice(dotIndex).toLowerCase();
+  if (!stem.trim() || !ALLOWED_ICON_EXTENSION_SET.has(suffix)) {
+    throw new Error(
+      `${fieldName} must have a non-empty filename stem and .png, .webp, or .svg extension`,
+    );
+  }
+  return value;
 }
 
 function validateCatalogWeight(entry, label) {
@@ -1123,7 +1163,7 @@ export function validateManifest(manifest) {
     }
   }
   if (manifest.icon !== undefined && manifest.icon !== null) {
-    validateSafeRelativePath(manifest.icon, "icon", 128);
+    validateSafeIconPath(manifest.icon, "icon", 128);
   }
   if (
     !Array.isArray(manifest.capabilities) ||

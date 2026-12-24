@@ -23,7 +23,11 @@ import zlib
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
 from yoao_plugin_sdk._process_group import _ManagedProcessGroup
-from yoao_plugin_sdk.manifest import EXTENSION_MANIFEST_SCHEMA, load_manifest_file
+from yoao_plugin_sdk.manifest import (
+    EXTENSION_MANIFEST_SCHEMA,
+    load_manifest_file,
+    validate_package_icon_file,
+)
 from yoao_plugin_sdk.trainer.files import atomic_write_json, digest_file
 from yoao_plugin_sdk.trainer.membership import POLICY_DIGEST, contract_for
 from yoao_plugin_sdk.trainer.protocol import (
@@ -420,6 +424,11 @@ def _check_manifest(manifest_path: Path | None) -> tuple[CheckResultV1, Any | No
             ),
             None,
         )
+    if manifest.icon is not None:
+        try:
+            validate_package_icon_file(manifest_path.parent, manifest.icon)
+        except ValueError as exc:
+            return _fail("manifest", f"manifest icon validation failed: {exc}"), None
     return (
         _ok(
             "manifest",

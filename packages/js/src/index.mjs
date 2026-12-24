@@ -1,4 +1,5 @@
 export {
+  ALLOWED_ICON_EXTENSIONS,
   EXTENSION_MANIFEST_SCHEMA,
   FORMAT_ADAPTER_PROTOCOL_VERSION,
   INFERENCE_CAPABILITIES,
@@ -6,12 +7,14 @@ export {
   INFERENCE_PROTOCOL_VERSION,
   INFERENCE_TASK_VALUES,
   INFERENCE_WIRE_PROTOCOL_VERSION,
+  MAX_ICON_BYTES,
   TARGET_ARCH_VALUES,
   TARGET_DEVICE_VALUES,
   TARGET_EXECUTION_MODES,
   TARGET_OS_VALUES,
   validateCatalogArtifacts,
   validateManifest,
+  validateSafeIconPath,
 } from "./manifest.mjs";
 export { validateThemeTokens } from "./theme.mjs";
 export { readSecret, verifyBearerToken } from "./auth.mjs";

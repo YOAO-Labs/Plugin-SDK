@@ -2,6 +2,8 @@ export const EXTENSION_MANIFEST_SCHEMA: "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION: "yoao-inference/v2";
 export const INFERENCE_WIRE_PROTOCOL_VERSION: "2.0";
 export const FORMAT_ADAPTER_PROTOCOL_VERSION: "yoao-format-adapter/stdio-v1";
+export const ALLOWED_ICON_EXTENSIONS: readonly [".png", ".webp", ".svg"];
+export const MAX_ICON_BYTES: 65536;
 export const INFERENCE_EXECUTION_MODES: readonly ["container", "direct", "uv_venv"];
 export const TARGET_OS_VALUES: readonly ["linux", "darwin", "windows"];
 export const TARGET_ARCH_VALUES: readonly ["amd64", "arm64"];
@@ -509,6 +511,11 @@ export type PreviewReportV1 =
   | PreviewFailedReportV1;
 
 export function validateManifest(manifest: unknown): ExtensionManifestV1;
+export function validateSafeIconPath(
+  value: unknown,
+  fieldName?: string,
+  maxLength?: number,
+): string;
 export function validateCatalogArtifacts(payload: unknown): CatalogArtifactsManifestV1;
 export function validateThemeTokens(themeDoc: unknown): ThemeTokensDocument;
 export function readSecret(

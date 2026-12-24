@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -94,6 +96,9 @@ _LEGACY_FLAT_INFERENCE_KEYS = frozenset(
     }
 )
 _MAX_MANIFEST_BYTES = 65536
+ALLOWED_ICON_EXTENSIONS = (".png", ".webp", ".svg")
+_ALLOWED_ICON_EXTENSION_SET = frozenset(ALLOWED_ICON_EXTENSIONS)
+MAX_ICON_BYTES = 65536
 
 _PROTOCOLS_BY_POINT: dict[str, tuple[str, ...]] = {
     "inference": (INFERENCE_PROTOCOL_VERSION,),
@@ -122,6 +127,89 @@ def validate_safe_relative_path(value: str, *, label: str = "path", max_length: 
     ):
         raise ValueError(f"{label} must be a canonical relative POSIX path without traversal")
     return cleaned
+
+
+def validate_safe_icon_path(
+    value: str, *, label: str = "icon", max_length: int = 128
+) -> str:
+    cleaned = _validate_printable_text(value, max_length=max_length, label=label)
+    if (
+        cleaned != value
+        or "\\" in cleaned
+        or ":" in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or cleaned.startswith("/")
+        or cleaned.startswith("~")
+        or cleaned.endswith("/")
+        or PurePosixPath(cleaned).is_absolute()
+    ):
+        raise ValueError(
+            f"{label} must be a canonical relative POSIX path without scheme, query, fragment, or traversal"
+        )
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(
+            f"{label} must be a canonical relative POSIX path without traversal"
+        )
+    filename = parts[-1]
+    dot_index = filename.rfind(".")
+    if dot_index <= 0:
+        raise ValueError(
+            f"{label} must have a non-empty filename stem and .png, .webp, or .svg extension"
+        )
+    stem = filename[:dot_index]
+    suffix = filename[dot_index:].lower()
+    if not stem.strip() or suffix not in _ALLOWED_ICON_EXTENSION_SET:
+        raise ValueError(
+            f"{label} must have a non-empty filename stem and .png, .webp, or .svg extension"
+        )
+    return cleaned
+
+
+def validate_package_icon_file(
+    package_dir: str | Path,
+    icon_path: str,
+    *,
+    max_bytes: int = MAX_ICON_BYTES,
+) -> Path:
+    rel = validate_safe_icon_path(icon_path, label="icon")
+    root_resolved = Path(package_dir).resolve()
+    if not root_resolved.is_dir():
+        raise ValueError(f"package directory is not a directory: {package_dir}")
+
+    current = root_resolved
+    parts = rel.split("/")
+    final_stat: os.stat_result | None = None
+    for idx, part in enumerate(parts):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError as exc:
+            raise ValueError(f"icon file not found: {rel!r}") from exc
+        except OSError as exc:
+            raise ValueError(f"cannot inspect icon path {rel!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"icon path must not traverse or reference a symlink: {rel!r}")
+        if idx < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"icon path parent component is not a directory: {rel!r}")
+        else:
+            final_stat = st
+
+    assert final_stat is not None
+    if not stat.S_ISREG(final_stat.st_mode):
+        raise ValueError(f"icon path must reference a regular file: {rel!r}")
+
+    resolved_target = current.resolve(strict=True)
+    if resolved_target == root_resolved or not resolved_target.is_relative_to(root_resolved):
+        raise ValueError(f"icon path escapes package directory: {rel!r}")
+
+    if final_stat.st_size < 1 or final_stat.st_size > max_bytes:
+        raise ValueError(
+            f"icon file {rel!r} size must be 1..{max_bytes} bytes, got {final_stat.st_size}"
+        )
+    return resolved_target
 
 
 def validate_entrypoint(entrypoint: list[str]) -> list[str]:
@@ -770,7 +858,7 @@ class ExtensionManifestV1(BaseModel):
         return (
             None
             if value is None
-            else validate_safe_relative_path(value, label="icon", max_length=128)
+            else validate_safe_icon_path(value, label="icon", max_length=128)
         )
 
     @model_validator(mode="after")

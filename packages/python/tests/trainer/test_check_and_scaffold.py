@@ -838,3 +838,53 @@ def test_synthetic_dataset_images_satisfy_detector_min_dimensions(tmp_path: Path
         assert png.startswith(b"\x89PNG\r\n\x1a\n")
         ihdr_width, ihdr_height = struct.unpack(">II", png[16:24])
         assert (ihdr_width, ihdr_height) == (sample["width"], sample["height"])
+
+
+def test_trainer_check_validates_manifest_icon_file_and_blocks_on_defect(
+    tmp_path: Path,
+) -> None:
+    from yoao_plugin_sdk.trainer.check import CheckStatus
+
+    project_dir = tmp_path / "icon-trainer"
+    init_trainer_example(project_dir)
+    manifest_path = project_dir / "manifest.json"
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cmd = [sys.executable, str(project_dir / "demo_trainer.py")]
+
+    # Valid icon passes manifest + describe + validate_config.
+    (project_dir / "assets").mkdir()
+    (project_dir / "assets" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    manifest_path.write_text(
+        json.dumps({**base_manifest, "icon": "assets/logo.png"}), encoding="utf-8"
+    )
+    ok_rep = check_trainer_plugin(cmd, manifest_path=manifest_path, skip_train=True)
+    assert ok_rep.passed is True
+    assert ok_rep.checks["manifest"].status is CheckStatus.PASSED
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_icon = outside / "secret.png"
+    outside_icon.write_bytes(b"\x89PNG\r\n\x1a\n")
+    (project_dir / "escape.png").symlink_to(outside_icon)
+    (project_dir / "linked-dir").symlink_to(outside)
+    (project_dir / "empty.png").write_bytes(b"")
+    (project_dir / "oversized.png").write_bytes(b"x" * 65537)
+
+    for icon_rel, expected_substr in (
+        ("assets/missing.png", "not found"),
+        ("empty.png", "size must be"),
+        ("oversized.png", "size must be"),
+        ("escape.png", "symlink"),
+        ("linked-dir/secret.png", "symlink"),
+    ):
+        manifest_path.write_text(
+            json.dumps({**base_manifest, "icon": icon_rel}), encoding="utf-8"
+        )
+        rep = check_trainer_plugin(cmd, manifest_path=manifest_path, skip_train=True)
+        assert rep.passed is False, icon_rel
+        assert rep.checks["manifest"].status is CheckStatus.FAILED, icon_rel
+        assert expected_substr in rep.checks["manifest"].detail, (
+            icon_rel,
+            rep.checks["manifest"].detail,
+        )
+        assert rep.checks["describe"].status is CheckStatus.BLOCKED, icon_rel

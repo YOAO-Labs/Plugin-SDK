@@ -36,6 +36,7 @@ from yoao_plugin_sdk.manifest import (
     FormatAdapterExtensionStdioV1,
     load_manifest_file,
     validate_entrypoint,
+    validate_package_icon_file,
 )
 
 _PYTHON_HEAD_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
@@ -582,6 +583,8 @@ def check_format_adapter_package(
                 f"expected {FORMAT_ADAPTER_PROTOCOL_STDIO_V1!r}"
             )
         ext = FormatAdapterExtensionStdioV1.model_validate(manifest.extension)
+        if manifest.icon is not None:
+            validate_package_icon_file(resolved_dir, manifest.icon)
     except Exception as exc:
         checks["manifest"] = FormatCheckStepV1(
             name="manifest",

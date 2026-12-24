@@ -26,6 +26,7 @@ import {
   validateManifest,
   validatePreviewReport,
   validatePreviewSpec,
+  validateSafeIconPath,
   validateServingCompatibility,
   validateThemeTokens,
   validateTrainEvent,
@@ -988,4 +989,150 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("validateSafeIconPath and validateManifest enforce icon path contract across all 4 extension points", () => {
+  const baseByPoint = {
+    inference: {
+      manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+      extension_point: "inference",
+      plugin_id: "yoao.icon.inference",
+      version: "1.0.0",
+      publisher: "YOAO Official",
+      license: "MIT",
+      protocol_version: INFERENCE_PROTOCOL_VERSION,
+      capabilities: ["inference", "ocr"],
+      extension: {
+        execution_mode: "direct",
+        models: [
+          {
+            id: "ocr",
+            task: "ocr",
+            is_interactive: false,
+            supported_prompts: ["none"],
+            supported_inputs: ["full_image"],
+            supported_geometric_outputs: ["polygon"],
+          },
+        ],
+        pools: { ocr: { cap: 1 } },
+        compute: { device: "cpu", gpu_memory_mb: 0 },
+      },
+    },
+    trainer: {
+      manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+      extension_point: "trainer",
+      plugin_id: "yoao.icon.trainer",
+      version: "1.0.0",
+      publisher: "YOAO Official",
+      license: "MIT",
+      protocol_version: TRAINER_PROTOCOL_VERSION,
+      entrypoint: ["yoao-trainer-icon"],
+      capabilities: ["train"],
+      resource: { memory_mb: 1024 },
+      extension: { framework_id: "icon-trainer" },
+    },
+    format_adapter: {
+      manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+      extension_point: "format_adapter",
+      plugin_id: "yoao.icon.format",
+      version: "1.0.0",
+      publisher: "YOAO Official",
+      license: "MIT",
+      protocol_version: FORMAT_ADAPTER_PROTOCOL_VERSION,
+      entrypoint: ["python", "-m", "icon_fmt.adapter"],
+      capabilities: ["import"],
+      extension: {
+        format_id: "icon-fmt",
+        adapter_version: "1.0.0",
+        media_types: ["image"],
+      },
+    },
+    theme: {
+      manifest_schema: EXTENSION_MANIFEST_SCHEMA,
+      extension_point: "theme",
+      plugin_id: "yoao.icon.theme",
+      version: "1.0.0",
+      publisher: "YOAO Official",
+      license: "MIT",
+      protocol_version: "yoao-theme/v1",
+      capabilities: ["dark"],
+      extension: { tokens_file: "tokens.json" },
+    },
+  };
+
+  const validIcons = [
+    "icon.png",
+    "assets/logo.webp",
+    "icon.svg",
+    "assets/icons/Brand.PNG",
+    "assets/Logo.WebP",
+    "assets/Mark.SVG",
+    `${"a".repeat(124)}.png`,
+  ];
+
+  for (const [point, base] of Object.entries(baseByPoint)) {
+    assert.equal(validateManifest(base).extension_point, point);
+    assert.equal(validateManifest({ ...base, icon: null }).icon, null);
+    for (const icon of validIcons) {
+      assert.equal(validateSafeIconPath(icon), icon);
+      const parsed = validateManifest({ ...base, icon });
+      assert.equal(parsed.icon, icon);
+    }
+  }
+
+  const invalidIcons = [
+    "",
+    "   ",
+    " icon.png",
+    "icon.png ",
+    "/icon.png",
+    "~/icon.png",
+    "~icon.png",
+    "icon.png/",
+    "https://example.com/icon.png",
+    "http://example.com/icon.png",
+    "data:image/png;base64,AAA",
+    "file:icon.png",
+    "C:icon.png",
+    "C:\\icon.png",
+    "../icon.png",
+    "./icon.png",
+    "a/../icon.png",
+    "a/./icon.png",
+    "a//icon.png",
+    "icon\\a.png",
+    "icon.jpg",
+    "icon.gif",
+    "icon.html",
+    "icon",
+    "icon.",
+    ".png",
+    ".webp",
+    ".svg",
+    "dir/.png",
+    "dir/.webp",
+    "dir/.svg",
+    "dir/ .png",
+    "icon.png?v=1",
+    "icon.png#x",
+    "icon\x00.png",
+    "icon\n.png",
+    "icon\x1f.png",
+    "icon\x7f.png",
+    `${"a".repeat(125)}.png`,
+  ];
+
+  for (const bad of invalidIcons) {
+    assert.throws(() => validateSafeIconPath(bad), /icon/, `expected rejection for ${JSON.stringify(bad)}`);
+    for (const base of Object.values(baseByPoint)) {
+      assert.throws(
+        () => validateManifest({ ...base, icon: bad }),
+        /icon/,
+        `expected manifest rejection for ${base.extension_point} icon=${JSON.stringify(bad)}`,
+      );
+    }
+  }
+
+  assert.throws(() => validateSafeIconPath(123), /icon must be a string/);
+  assert.throws(() => validateManifest({ ...baseByPoint.theme, icon: 123 }), /icon must be a string/);
 });

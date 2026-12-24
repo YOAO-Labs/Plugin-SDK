@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from yoao_plugin_sdk import (
     EXTENSION_MANIFEST_SCHEMA,
     EXTENSION_POINTS,
+    MAX_ICON_BYTES,
     CatalogArtifactsManifestV1,
     CatalogTargetArtifactV1,
     CatalogWeightAssetV1,
@@ -22,6 +23,8 @@ from yoao_plugin_sdk import (
     load_manifest_file,
     read_secret,
     validate_catalog_artifacts_dict,
+    validate_package_icon_file,
+    validate_safe_icon_path,
     verify_bearer_token,
 )
 from yoao_plugin_sdk.cli import main as cli_main
@@ -1420,3 +1423,191 @@ def test_weight_plan_manifest_validates_without_inference_contract(monkeypatch) 
                 "extension": {**doc["extension"], "asset_manifest_sha256": DIGEST_B},
             }
         )
+
+
+def test_icon_path_contract_across_all_extension_points_and_package_validation(
+    tmp_path: Path,
+) -> None:
+    base_by_point: dict[str, dict[str, Any]] = {
+        "inference": {
+            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+            "extension_point": "inference",
+            "plugin_id": "yoao.icon.inference",
+            "version": "1.0.0",
+            "publisher": "YOAO Official",
+            "license": "MIT",
+            "protocol_version": INFERENCE_PROTOCOL_VERSION,
+            "capabilities": ["inference", "ocr"],
+            "extension": {
+                "execution_mode": "direct",
+                "models": [
+                    {
+                        "id": "ocr",
+                        "task": "ocr",
+                        "is_interactive": False,
+                        "supported_prompts": ["none"],
+                        "supported_inputs": ["full_image"],
+                        "supported_geometric_outputs": ["polygon"],
+                    }
+                ],
+                "pools": {"ocr": {"cap": 1}},
+                "compute": {"device": "cpu", "gpu_memory_mb": 0},
+            },
+        },
+        "trainer": {
+            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+            "extension_point": "trainer",
+            "plugin_id": "yoao.icon.trainer",
+            "version": "1.0.0",
+            "publisher": "YOAO Official",
+            "license": "MIT",
+            "protocol_version": TRAINER_PROTOCOL_VERSION,
+            "entrypoint": ["yoao-trainer-icon"],
+            "capabilities": ["train"],
+            "resource": {"memory_mb": 1024},
+            "extension": {"framework_id": "icon-trainer"},
+        },
+        "format_adapter": {
+            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+            "extension_point": "format_adapter",
+            "plugin_id": "yoao.icon.format",
+            "version": "1.0.0",
+            "publisher": "YOAO Official",
+            "license": "MIT",
+            "protocol_version": FORMAT_ADAPTER_PROTOCOL_STDIO_V1,
+            "entrypoint": ["python", "-m", "icon_fmt.adapter"],
+            "capabilities": ["import"],
+            "extension": {
+                "format_id": "icon-fmt",
+                "adapter_version": "1.0.0",
+                "media_types": ["image"],
+            },
+        },
+        "theme": {
+            "manifest_schema": EXTENSION_MANIFEST_SCHEMA,
+            "extension_point": "theme",
+            "plugin_id": "yoao.icon.theme",
+            "version": "1.0.0",
+            "publisher": "YOAO Official",
+            "license": "MIT",
+            "protocol_version": "yoao-theme/v1",
+            "capabilities": ["dark"],
+            "extension": {"tokens_file": "tokens.json"},
+        },
+    }
+
+    valid_icons = (
+        "icon.png",
+        "assets/logo.webp",
+        "icon.svg",
+        "assets/icons/Brand.PNG",
+        "assets/Logo.WebP",
+        "assets/Mark.SVG",
+        "a" * 124 + ".png",
+    )
+    for point, base in base_by_point.items():
+        assert ExtensionManifestV1.model_validate(base).icon is None
+        assert ExtensionManifestV1.model_validate({**base, "icon": None}).icon is None
+        for icon in valid_icons:
+            assert validate_safe_icon_path(icon) == icon
+            parsed = ExtensionManifestV1.model_validate({**base, "icon": icon})
+            assert parsed.extension_point == point
+            assert parsed.icon == icon
+
+    invalid_icons = (
+        "",
+        "   ",
+        " icon.png",
+        "icon.png ",
+        "/icon.png",
+        "~/icon.png",
+        "~icon.png",
+        "icon.png/",
+        "https://example.com/icon.png",
+        "http://example.com/icon.png",
+        "data:image/png;base64,AAA",
+        "file:icon.png",
+        "C:icon.png",
+        "C:\\icon.png",
+        "../icon.png",
+        "./icon.png",
+        "a/../icon.png",
+        "a/./icon.png",
+        "a//icon.png",
+        "icon\\a.png",
+        "icon.jpg",
+        "icon.gif",
+        "icon.html",
+        "icon",
+        "icon.",
+        ".png",
+        ".webp",
+        ".svg",
+        "dir/.png",
+        "dir/.webp",
+        "dir/.svg",
+        "dir/ .png",
+        "icon.png?v=1",
+        "icon.png#x",
+        "icon\x00.png",
+        "icon\n.png",
+        "icon\x1f.png",
+        "icon\x7f.png",
+        "a" * 125 + ".png",
+    )
+    for bad in invalid_icons:
+        with pytest.raises(ValueError):
+            validate_safe_icon_path(bad)
+        for base in base_by_point.values():
+            with pytest.raises(ValidationError):
+                ExtensionManifestV1.model_validate({**base, "icon": bad})
+
+    # Package directory validation: regular file, boundaries, missing, oversized, symlink escapes.
+    pkg = tmp_path / "pkg"
+    outside = tmp_path / "outside"
+    (pkg / "assets").mkdir(parents=True)
+    outside.mkdir()
+
+    ok_icon = pkg / "assets" / "logo.webp"
+    ok_icon.write_bytes(b"\x01")
+    assert validate_package_icon_file(pkg, "assets/logo.webp") == ok_icon.resolve()
+
+    max_icon = pkg / "max.png"
+    max_icon.write_bytes(b"x" * MAX_ICON_BYTES)
+    assert validate_package_icon_file(pkg, "max.png") == max_icon.resolve()
+
+    with pytest.raises(ValueError, match="not found"):
+        validate_package_icon_file(pkg, "missing.png")
+
+    empty_icon = pkg / "empty.png"
+    empty_icon.write_bytes(b"")
+    with pytest.raises(ValueError, match="size must be"):
+        validate_package_icon_file(pkg, "empty.png")
+
+    oversized_icon = pkg / "oversized.png"
+    oversized_icon.write_bytes(b"x" * (MAX_ICON_BYTES + 1))
+    with pytest.raises(ValueError, match="size must be"):
+        validate_package_icon_file(pkg, "oversized.png")
+
+    dir_icon = pkg / "dir.png"
+    dir_icon.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        validate_package_icon_file(pkg, "dir.png")
+
+    outside_icon = outside / "secret.png"
+    outside_icon.write_bytes(b"\x89PNG\r\n\x1a\n")
+    (pkg / "escape.png").symlink_to(outside_icon)
+    with pytest.raises(ValueError, match="symlink"):
+        validate_package_icon_file(pkg, "escape.png")
+
+    (pkg / "internal-link.png").symlink_to(ok_icon)
+    with pytest.raises(ValueError, match="symlink"):
+        validate_package_icon_file(pkg, "internal-link.png")
+
+    (pkg / "dangling.png").symlink_to(outside / "does-not-exist.png")
+    with pytest.raises(ValueError, match="symlink"):
+        validate_package_icon_file(pkg, "dangling.png")
+
+    (pkg / "linked-dir").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        validate_package_icon_file(pkg, "linked-dir/secret.png")

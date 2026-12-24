@@ -670,6 +670,13 @@ def test_format_adapter_manifest_js_python_parity(tmp_path: Path) -> None:
             {**valid_doc, "extension": {**valid_doc["extension"], "option_schema": {}}},
             False,
         ),
+        ("icon_valid_png", {**valid_doc, "icon": "assets/icon.png"}, True),
+        ("icon_valid_webp", {**valid_doc, "icon": "assets/logo.webp"}, True),
+        ("icon_valid_svg", {**valid_doc, "icon": "icon.svg"}, True),
+        ("icon_https_rejected", {**valid_doc, "icon": "https://example.com/icon.png"}, False),
+        ("icon_jpg_rejected", {**valid_doc, "icon": "icon.jpg"}, False),
+        ("icon_bare_ext_rejected", {**valid_doc, "icon": "dir/.png"}, False),
+        ("icon_query_rejected", {**valid_doc, "icon": "icon.png?v=1"}, False),
     ]
     for name, doc, expected_valid in cases:
         manifest_file = tmp_path / f"{name}.json"
@@ -721,3 +728,65 @@ def test_check_timeout_kills_surviving_grandchild_holding_pipes(tmp_path: Path) 
         )
     elapsed = time.monotonic() - started
     assert elapsed < 1.5, f"timed out subprocess hung on grandchild pipe ({elapsed:.2f}s)"
+
+
+def test_format_check_validates_package_icon_file_and_rejects_symlinks_and_oversized(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "icon-fmt"
+    assert cli_main(["init", "--type", "format_adapter", str(target)]) == 0
+    manifest_path = target / "manifest.json"
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Valid icon file under package_dir passes check.
+    (target / "assets").mkdir()
+    (target / "assets" / "icon.svg").write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+    manifest_path.write_text(
+        json.dumps({**base_manifest, "icon": "assets/icon.svg"}), encoding="utf-8"
+    )
+    ok_report = check_format_adapter_package(target)
+    assert ok_report.passed is True
+    assert ok_report.checks["manifest"].status == "passed"
+
+    # Missing icon file fails manifest step.
+    manifest_path.write_text(
+        json.dumps({**base_manifest, "icon": "assets/missing.png"}), encoding="utf-8"
+    )
+    missing_report = check_format_adapter_package(target)
+    assert missing_report.passed is False
+    assert missing_report.checks["manifest"].status == "failed"
+    assert "not found" in missing_report.checks["manifest"].detail
+
+    # Empty icon file (0 bytes) fails.
+    (target / "empty.png").write_bytes(b"")
+    manifest_path.write_text(json.dumps({**base_manifest, "icon": "empty.png"}), encoding="utf-8")
+    empty_report = check_format_adapter_package(target)
+    assert empty_report.passed is False
+    assert "size must be" in empty_report.checks["manifest"].detail
+
+    # Oversized icon file (> 65536 bytes) fails.
+    (target / "big.png").write_bytes(b"x" * 65537)
+    manifest_path.write_text(json.dumps({**base_manifest, "icon": "big.png"}), encoding="utf-8")
+    big_report = check_format_adapter_package(target)
+    assert big_report.passed is False
+    assert "size must be" in big_report.checks["manifest"].detail
+
+    # Symlink file escape fails.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_icon = outside / "secret.png"
+    outside_icon.write_bytes(b"\x89PNG\r\n\x1a\n")
+    (target / "escape.png").symlink_to(outside_icon)
+    manifest_path.write_text(json.dumps({**base_manifest, "icon": "escape.png"}), encoding="utf-8")
+    escape_report = check_format_adapter_package(target)
+    assert escape_report.passed is False
+    assert "symlink" in escape_report.checks["manifest"].detail
+
+    # Symlink intermediate directory escape fails.
+    (target / "linked").symlink_to(outside)
+    manifest_path.write_text(
+        json.dumps({**base_manifest, "icon": "linked/secret.png"}), encoding="utf-8"
+    )
+    dir_escape_report = check_format_adapter_package(target)
+    assert dir_escape_report.passed is False
+    assert "symlink" in dir_escape_report.checks["manifest"].detail
