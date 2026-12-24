@@ -275,3 +275,33 @@ def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(
         sdk_manifest.ExtensionManifestV1.model_validate(missing_format)
     with pytest.raises(ValidationError):
         platform_plugin.InferenceExtensionManifestV1.model_validate(missing_format)
+
+
+def test_inference_ui_modes_constants_and_schema_match_platform_contract() -> None:
+    from yoao_inference_contract import ui_modes as platform_ui
+    from yoao_plugin_sdk.inference import ui_modes as sdk_ui
+
+    assert sdk_ui.MAX_INFERENCE_UI_MODES == platform_ui.MAX_INFERENCE_UI_MODES
+    assert sdk_ui.MAX_UI_MODE_DEFAULT_PARAMS == platform_ui.MAX_UI_MODE_DEFAULT_PARAMS
+    assert sdk_ui.UI_MODE_ID_PATTERN == platform_ui.UI_MODE_ID_PATTERN
+    assert sdk_ui.UI_MODE_HOTKEY_PATTERN == platform_ui.UI_MODE_HOTKEY_PATTERN
+    assert sdk_ui.UI_MODE_PROMPT_FAMILIES == platform_ui.UI_MODE_PROMPT_FAMILIES
+    assert sdk_ui.UI_MODE_OUTPUT_GEOMETRIES == platform_ui.UI_MODE_OUTPUT_GEOMETRIES
+    assert sdk_ui.WORKBENCH_TOOL_ICON_IDS == platform_ui.WORKBENCH_TOOL_ICON_IDS
+
+    def _strip_mapping(schema: Any) -> Any:
+        if isinstance(schema, dict):
+            return {
+                k: _strip_mapping(v)
+                for k, v in schema.items()
+                if k != "mapping"
+            }
+        if isinstance(schema, list):
+            return [_strip_mapping(item) for item in schema]
+        return schema
+
+    sdk_schema = _strip_mapping(_deref_schema(sdk_ui.InferenceUiModeV1.model_json_schema()))
+    platform_schema = _strip_mapping(
+        _deref_schema(platform_ui.InferenceUiModeDeclarationV1.model_json_schema())
+    )
+    assert sdk_schema == platform_schema
