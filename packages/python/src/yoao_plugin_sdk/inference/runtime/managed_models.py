@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +19,11 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException
+
+if os.name == "nt":
+    from yoao_inference_contract import os_primitives
+else:
+    import fcntl
 
 if sys.version_info >= (3, 11):
     from enum import StrEnum
@@ -84,6 +88,9 @@ def _flush_and_sync_file(stream: Any) -> None:
 
 def _write_json_file_synced(path: Path, payload: dict[str, Any]) -> None:
     data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    if os.name == "nt":
+        os_primitives.atomic_write_bytes(path, data)
+        return
     with path.open("wb") as stream:
         stream.write(data)
         stream.flush()
@@ -97,22 +104,24 @@ class ManagedModelStore:
         self._validate_receipt = validate_receipt
         self._locks: dict[str, _RefCountedLock] = {}
 
-    def _open_lock_file(self, namespace: str, identity: str) -> int:
-        locks_root = self.root / ".locks"
-        directory = locks_root / namespace
+    def _lock_path(self, namespace: str, identity: str) -> Path:
+        directory = self.root / ".locks" / namespace
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        locks_root.chmod(0o700)
-        return os.open(
-            directory / f"{identity}.lock", os.O_CREAT | os.O_RDWR, 0o600
-        )
+        if os.name != "nt":
+            directory.parent.chmod(0o700)
+        return directory / f"{identity}.lock"
 
     @staticmethod
-    def _try_flock_nb(descriptor: int) -> bool:
+    def _try_lock(path: Path):
+        if os.name == "nt":
+            return os_primitives.acquire_file_lock(path, blocking=False)
+        stream = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b")
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            return False
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
 
     @asynccontextmanager
     async def _process_lock(
@@ -147,15 +156,15 @@ class ManagedModelStore:
         token = _HELD_LOCKS.set((*held, (store_id, namespace, identity)))
         try:
             async with entry.lock:
-                descriptor = await asyncio.to_thread(
-                    self._open_lock_file, namespace, identity
-                )
-                try:
-                    while not await asyncio.to_thread(self._try_flock_nb, descriptor):
+                path = await asyncio.to_thread(self._lock_path, namespace, identity)
+                while True:
+                    try:
+                        lock = await asyncio.to_thread(self._try_lock, path)
+                        break
+                    except BlockingIOError:
                         await asyncio.sleep(0.05)
+                with lock:
                     yield
-                finally:
-                    os.close(descriptor)
         finally:
             _HELD_LOCKS.reset(token)
             entry.refcount -= 1
@@ -179,6 +188,17 @@ class ManagedModelStore:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+    def _publish(self, source: Path, target: Path, *, seal_blob: bool = False) -> None:
+        if os.name == "nt":
+            from yoao_native import publish_staged
+
+            publish_staged(str(source), str(target), seal_blob)
+        else:
+            if seal_blob:
+                source.chmod(0o400)
+            os.replace(source, target)
+            self._sync_directory(target.parent)
 
     def _probe_version_locked(
         self, version_id: str, expected: dict[str, Any]
@@ -325,14 +345,13 @@ class ManagedModelStore:
         blobs_root = self.root / ".blobs"
         blobs = blobs_root / "sha256"
         blobs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        blobs_root.chmod(0o700)
+        if os.name != "nt":
+            blobs_root.chmod(0o700)
         return blobs
 
-    def _publish_blob_sync(self, path: Path, blob: Path, blobs_dir: Path) -> None:
-        path.chmod(0o400)
+    def _publish_blob_sync(self, path: Path, blob: Path) -> None:
         # Never modify an inode that another retained version may link.
-        os.replace(path, blob)
-        self._sync_directory(blobs_dir)
+        self._publish(path, blob, seal_blob=True)
         os.link(blob, path)
 
     async def _materialize_blob(
@@ -351,19 +370,18 @@ class ManagedModelStore:
             else:
                 await self._download_blob(body, path)
                 await self._inspect_for_install(path, expected)
-                await asyncio.to_thread(self._publish_blob_sync, path, blob, blobs)
+                await asyncio.to_thread(self._publish_blob_sync, path, blob)
 
     def _publish_repair_sync(self, staged_weights: Path, directory: Path) -> None:
-        os.replace(staged_weights, directory / "weights.pt")
-        self._sync_directory(directory)
+        self._publish(staged_weights, directory / "weights.pt")
 
     def _publish_fresh_sync(
         self, staging: Path, directory: Path, expected: dict[str, Any]
     ) -> None:
         _write_json_file_synced(staging / "receipt.json", expected)
-        self._sync_directory(staging)
-        os.replace(staging, directory)
-        self._sync_directory(self.root)
+        if os.name != "nt":
+            self._sync_directory(staging)
+        self._publish(staging, directory)
 
     def receipt(self, version_id: str, *, verify: bool = True) -> dict[str, Any]:
         version_id = str(uuid.UUID(version_id))
@@ -398,7 +416,10 @@ class ManagedModelStore:
         return self.root / str(uuid.UUID(version_id)) / "weights.pt", receipt
 
     def _ensure_root_dir(self) -> None:
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "nt":
+            os_primitives.ensure_private_state_dir(self.root)
+        else:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     async def install(self, body: Any) -> dict[str, Any]:
         version_id = str(body.model_version_id)

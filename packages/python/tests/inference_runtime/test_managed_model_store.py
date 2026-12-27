@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -113,7 +114,7 @@ async def test_install_probe_states_and_staging_fsync(
     monkeypatch.setattr(ManagedModelStore, "_sync_directory", staticmethod(_recording_sync))
 
     store = ManagedModelStore(
-        tmp_path,
+        tmp_path / "models",
         inspect=lambda _path, _exp: None,
         validate_receipt=lambda _receipt, _path: None,
     )
@@ -124,18 +125,30 @@ async def test_install_probe_states_and_staging_fsync(
     # Install succeeds, syncs staging directory before rename, and resolve() succeeds.
     receipt = await store.install(payload)
     assert receipt == expected
-    assert any(path.name == VERSION_1 and ".install-" in str(path.parent) for path in synced_dirs)
+    if os.name == "posix":
+        assert any(path.name == VERSION_1 and ".install-" in str(path.parent) for path in synced_dirs)
     resolved_path, resolved_receipt = store.resolve(VERSION_1, payload.sha256)
     assert resolved_path.read_bytes() == weights
     assert resolved_receipt == expected
+    assert json.loads((resolved_path.parent / "receipt.json").read_bytes()) == expected
+    if os.name == "nt":
+        with pytest.raises(PermissionError):
+            resolved_path.open("r+b")
+
+    # Another version must reuse the immutable blob even if the source is gone.
+    _patch_httpx_stream(monkeypatch, payload=b"unavailable")
+    await store.install(_make_payload(VERSION_2, weights))
+    sibling_path, _ = store.resolve(VERSION_2, payload.sha256)
+    assert sibling_path.samefile(resolved_path)
 
     # 2. Valid installed state -> INSTALLED_VALID
     assert store._probe_version_locked(VERSION_1, expected).status is InstallProbe.INSTALLED_VALID
 
     # 3. Corrupted weights -> REPAIRABLE_WEIGHTS
-    weights_path = tmp_path / VERSION_1 / "weights.pt"
+    weights_path = store.root / VERSION_1 / "weights.pt"
     weights_path.unlink()
     weights_path.write_bytes(b"corrupted")
+    assert sibling_path.read_bytes() == weights
     assert (
         store._probe_version_locked(VERSION_1, expected).status
         is InstallProbe.REPAIRABLE_WEIGHTS
@@ -164,14 +177,14 @@ async def test_repair_path_revalidates_receipt_before_publishing(
             raise ValueError("receipt invariant rejected")
 
     store = ManagedModelStore(
-        tmp_path,
+        tmp_path / "models",
         inspect=lambda _path, _exp: None,
         validate_receipt=_validate_receipt,
     )
     await store.install(payload)
 
     # Simulate missing/corrupted weights so next install takes the repair path.
-    weights_path = tmp_path / VERSION_1 / "weights.pt"
+    weights_path = store.root / VERSION_1 / "weights.pt"
     weights_path.unlink()
 
     # If _validate_receipt fails on repair, install() MUST fail (422) rather than
@@ -200,7 +213,7 @@ async def test_lock_table_reclaimed_and_lock_ordering_enforced(
     p2 = _make_payload(VERSION_2, weights_2)
 
     store = ManagedModelStore(
-        tmp_path,
+        tmp_path / "models",
         inspect=lambda _path, _exp: None,
         validate_receipt=lambda _receipt, _path: None,
     )
@@ -262,7 +275,7 @@ async def test_malformed_content_length_maps_to_422(
     )
 
     store = ManagedModelStore(
-        tmp_path,
+        tmp_path / "models",
         inspect=lambda _path, _exp: None,
         validate_receipt=lambda _receipt, _path: None,
     )
