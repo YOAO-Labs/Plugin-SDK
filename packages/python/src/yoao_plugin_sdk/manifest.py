@@ -274,13 +274,17 @@ class ExtensionResourceV1(BaseModel):
 class InferenceComputeV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    device: Literal["cpu", "cuda"]
+    device: Literal["cpu", "cuda", "mps"]
     gpu_memory_mb: StrictInt = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_compute(self) -> InferenceComputeV1:
         if self.device == "cpu" and self.gpu_memory_mb != 0:
             raise ValueError("CPU compute must have gpu_memory_mb == 0")
+        if self.device == "mps" and self.gpu_memory_mb != 0:
+            raise ValueError(
+                "MPS compute uses unified memory and must have gpu_memory_mb == 0"
+            )
         return self
 
 
@@ -331,7 +335,7 @@ class InferenceManagedModelCompatibilityV1(BaseModel):
 
     framework: StrictStr = Field(min_length=1, max_length=64)
     format: StrictStr | None = Field(min_length=1, max_length=64)
-    runtime_device: Literal["cpu", "cuda"]
+    runtime_device: Literal["cpu", "cuda", "mps"]
 
     @model_validator(mode="after")
     def _validate_canonical(self) -> InferenceManagedModelCompatibilityV1:

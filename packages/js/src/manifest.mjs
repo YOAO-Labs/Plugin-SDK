@@ -778,8 +778,8 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
 
   assertPlainObject(ext.compute, "inference extension.compute");
   assertAllowedKeys(ext.compute, COMPUTE_KEYS, "inference extension.compute");
-  if (ext.compute.device !== "cpu" && ext.compute.device !== "cuda") {
-    throw new Error("inference extension.compute.device must be 'cpu' or 'cuda'");
+  if (ext.compute.device !== "cpu" && ext.compute.device !== "cuda" && ext.compute.device !== "mps") {
+    throw new Error("inference extension.compute.device must be 'cpu', 'cuda', or 'mps'");
   }
   const gpuMemoryMb = ext.compute.gpu_memory_mb === undefined ? 0 : ext.compute.gpu_memory_mb;
   if (!Number.isInteger(gpuMemoryMb) || gpuMemoryMb < 0) {
@@ -787,6 +787,9 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
   }
   if (ext.compute.device === "cpu" && gpuMemoryMb !== 0) {
     throw new Error("CPU compute must have gpu_memory_mb == 0");
+  }
+  if (ext.compute.device === "mps" && gpuMemoryMb !== 0) {
+    throw new Error("MPS compute uses unified memory and must have gpu_memory_mb == 0");
   }
 
   if (ext.sdk_compatibility !== undefined && ext.sdk_compatibility !== null) {
@@ -833,8 +836,8 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     ) {
       throw new Error("managed_model_compatibility.format must be null or canonical string");
     }
-    if (item.runtime_device !== "cpu" && item.runtime_device !== "cuda") {
-      throw new Error("managed_model_compatibility.runtime_device must be 'cpu' or 'cuda'");
+    if (item.runtime_device !== "cpu" && item.runtime_device !== "cuda" && item.runtime_device !== "mps") {
+      throw new Error("managed_model_compatibility.runtime_device must be 'cpu', 'cuda', or 'mps'");
     }
     if (item.runtime_device !== ext.compute.device) {
       throw new Error("managed_model_compatibility.runtime_device must match compute.device");

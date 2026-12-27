@@ -85,7 +85,7 @@ export type InferenceCapability =
   | "managed_evaluation";
 
 export interface InferenceComputeV1 {
-  device: "cpu" | "cuda";
+  device: "cpu" | "cuda" | "mps";
   gpu_memory_mb?: number;
 }
 
@@ -105,7 +105,7 @@ export interface InferencePoolTopologyV1 {
 export interface InferenceManagedModelCompatibilityV1 {
   framework: string;
   format: string | null;
-  runtime_device: "cpu" | "cuda";
+  runtime_device: "cpu" | "cuda" | "mps";
 }
 
 export interface CatalogWeightAssetV1 {
