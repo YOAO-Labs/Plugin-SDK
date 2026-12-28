@@ -1,1 +1,1 @@
-yoao-sdk @ https://github.com/YOAO-Labs/YOAO/archive/4dd5243e681cc70f828cec83ceb31f128d68341d.tar.gz#subdirectory=packages/python-sdk --hash=sha256:3d8d06ea7123b4e83381632663a343306a0f6e3a51a13bf01b785cd48e3ab598
+yoao-sdk==0.21.0 --hash=sha256:4b0cc6eb8012e583ac1885dfd2885208156372325ba94cee02f15c7c8fabf8a3
