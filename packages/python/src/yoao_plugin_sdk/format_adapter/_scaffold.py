@@ -83,7 +83,7 @@ version = "0.1.0"
 description = "YOAO stdio format adapter plugin ({directory.name})."
 requires-python = ">=3.10"
 dependencies = [
-    "yoao-plugin-sdk[format]>=0.1.0",
+    "yoao-plugin-sdk[format]>=0.2.0",
 ]
 
 [project.scripts]

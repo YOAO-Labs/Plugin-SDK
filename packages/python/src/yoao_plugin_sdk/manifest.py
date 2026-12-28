@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -59,7 +59,7 @@ INFERENCE_TASK_VALUES = (
     "tracker",
     "interactive_seg",
 )
-INFERENCE_CAPABILITIES = (
+InferenceCapability = Literal[
     "inference",
     "detection",
     "segmentation",
@@ -72,7 +72,8 @@ INFERENCE_CAPABILITIES = (
     "doc_layout",
     "managed_models",
     "managed_evaluation",
-)
+]
+INFERENCE_CAPABILITIES = get_args(InferenceCapability)
 
 PLUGIN_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 OCI_DIGEST_PATTERN = re.compile(
@@ -417,8 +418,6 @@ class CatalogTargetArtifactV1(BaseModel):
     execution_mode: Literal["container", "uv_venv"] = "container"
     python_version: StrictStr | None = Field(default=None, min_length=1, max_length=64)
     artifact: StrictStr | None = Field(default=None, min_length=1, max_length=512)
-    package_url: StrictStr | None = Field(default=None, min_length=1, max_length=512)
-    package_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
     lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     entrypoint: list[StrictStr] | None = None
@@ -443,15 +442,6 @@ class CatalogTargetArtifactV1(BaseModel):
             raise ValueError("target.artifact must not contain whitespace")
         return cleaned
 
-    @field_validator("package_url")
-    @classmethod
-    def _validate_package_url(cls, value: str | None) -> str | None:
-        return (
-            None
-            if value is None
-            else _validate_printable_text(value, max_length=512, label="target.package_url")
-        )
-
     @field_validator("lockfile")
     @classmethod
     def _validate_lockfile(cls, value: str | None) -> str | None:
@@ -464,8 +454,6 @@ class CatalogTargetArtifactV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_target_consistency(self) -> CatalogTargetArtifactV1:
-        if self.package_sha256 is not None and self.package_url is None:
-            raise ValueError("target.package_sha256 requires target.package_url")
         if self.lockfile_sha256 is not None and self.lockfile is None:
             raise ValueError("target.lockfile_sha256 requires target.lockfile")
         if len({w.path for w in self.weights}) != len(self.weights):
@@ -557,6 +545,82 @@ class CatalogArtifactsManifestV1(BaseModel):
         return self
 
 
+class InferenceRuntimeTargetV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_mode: Literal["container", "uv_venv"]
+    os: Literal["linux", "darwin", "windows"] = "linux"
+    arch: Literal["amd64", "arm64"]
+    device: Literal["cpu", "cuda", "mps"]
+    entrypoint: list[StrictStr]
+    resource: ExtensionResourceV1 | None = None
+    gpu_memory_mb: StrictInt = Field(default=0, ge=0)
+    extras: list[StrictStr] = Field(default_factory=list, max_length=16)
+    system_dependencies: list[StrictStr] = Field(default_factory=list, max_length=64)
+    capabilities: list[InferenceCapability] | None = None
+    models: list[InferenceModelCapabilityV1] | None = None
+    managed_model_compatibility: list[InferenceManagedModelCompatibilityV1] | None = None
+    asset_manifest_sha256: StrictStr | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
+    weight_plan: _WeightPlanV1 | None = None
+
+    @field_validator("entrypoint")
+    @classmethod
+    def _validate_target_entrypoint(cls, value: list[str]) -> list[str]:
+        return validate_entrypoint(value)
+
+    @field_validator("extras")
+    @classmethod
+    def _validate_extras(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value):
+            raise ValueError("runtime target extras must be nonempty canonical strings")
+        if len(value) != len(set(value)):
+            raise ValueError("runtime target extras must not contain duplicates")
+        return value
+
+    @field_validator("system_dependencies")
+    @classmethod
+    def _validate_system_dependencies(cls, value: list[str]) -> list[str]:
+        if any(not item or item.strip() != item for item in value):
+            raise ValueError("runtime target system_dependencies must be nonempty canonical strings")
+        if len(value) != len(set(value)):
+            raise ValueError("runtime target system_dependencies must not contain duplicates")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> InferenceRuntimeTargetV1:
+        if self.device in {"cpu", "mps"} and self.gpu_memory_mb != 0:
+            raise ValueError(f"{self.device.upper()} runtime target must have gpu_memory_mb == 0")
+        if self.device == "cuda" and self.gpu_memory_mb <= 0:
+            raise ValueError("CUDA runtime target requires gpu_memory_mb > 0")
+        if self.execution_mode == "container":
+            if self.device == "mps":
+                raise ValueError("container runtime target does not support Apple Silicon MPS")
+            if self.extras:
+                raise ValueError("container runtime target must not declare uv extras")
+            if self.weight_plan is not None:
+                raise ValueError("weight_plan is only supported for uv_venv runtime targets")
+        if self.capabilities is not None:
+            if not (1 <= len(self.capabilities) <= 16):
+                raise ValueError("runtime target capabilities must contain 1..16 items")
+            if len(set(self.capabilities)) != len(self.capabilities):
+                raise ValueError("runtime target capabilities must not contain duplicates")
+            if "inference" not in self.capabilities:
+                raise ValueError("runtime target capabilities must include 'inference'")
+            if "managed_evaluation" in self.capabilities and "managed_models" not in self.capabilities:
+                raise ValueError("managed_evaluation requires managed_models capability")
+        if self.models is not None:
+            if not (1 <= len(self.models) <= 128):
+                raise ValueError("runtime target models must contain 1..128 entries")
+            if len({m.id for m in self.models}) != len(self.models):
+                raise ValueError("runtime target model ids must be unique")
+        if self.managed_model_compatibility is not None:
+            if any(item.runtime_device != self.device for item in self.managed_model_compatibility):
+                raise ValueError("runtime target managed_model_compatibility runtime_device must match device")
+        return self
+
+
 class InferenceExtensionV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -576,6 +640,7 @@ class InferenceExtensionV1(BaseModel):
     lockfile: StrictStr | None = Field(default=None, min_length=1, max_length=255)
     lockfile_sha256: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     target_artifacts: list[CatalogTargetArtifactV1] = Field(default_factory=list)
+    runtime_targets: list[InferenceRuntimeTargetV1] = Field(default_factory=list, max_length=64)
     weights: list[CatalogWeightAssetV1] = Field(default_factory=list)
 
     @field_validator("lockfile")
@@ -600,6 +665,12 @@ class InferenceExtensionV1(BaseModel):
             for item in self.managed_model_compatibility
         ):
             raise ValueError("managed_model_compatibility runtime_device must match compute.device")
+        seen_runtime_targets: set[tuple[str, str, str, str]] = set()
+        for rt in self.runtime_targets:
+            rt_key = (rt.execution_mode, rt.os, rt.arch, rt.device)
+            if rt_key in seen_runtime_targets:
+                raise ValueError(f"duplicate runtime_targets entry: {rt_key}")
+            seen_runtime_targets.add(rt_key)
         return self
 
 
@@ -887,23 +958,64 @@ class ExtensionManifestV1(BaseModel):
         if self.extension_point == "inference":
             if "inference" not in self.capabilities:
                 raise ValueError("inference manifest must include 'inference' capability")
+            plan: _WeightPlanV1 | None = None
             if "weight_plan" in self.extension:
                 extension = dict(self.extension)
                 plan = _WeightPlanV1.model_validate(extension.pop("weight_plan"))
                 parsed_ext = InferenceExtensionV1.model_validate(extension)
-                if (
-                    parsed_ext.execution_mode != "uv_venv"
-                    or parsed_ext.asset_manifest_sha256 != plan.asset_manifest_sha256()
-                ):
+                has_uv_runtime_target = any(
+                    rt.execution_mode == "uv_venv" for rt in parsed_ext.runtime_targets
+                )
+                if parsed_ext.execution_mode != "uv_venv" and not has_uv_runtime_target:
                     raise ValueError("weight plan requires a matching uv asset manifest digest")
                 if "weights" in extension:
                     raise ValueError("weight_plan and weights cannot both be declared")
-                if {selection.model_id for selection in plan.selections} != {
-                    model.id for model in parsed_ext.models
-                }:
-                    raise ValueError("weight plan does not cover the declared models")
+                if parsed_ext.execution_mode == "uv_venv":
+                    if parsed_ext.asset_manifest_sha256 != plan.asset_manifest_sha256():
+                        raise ValueError("weight plan requires a matching uv asset manifest digest")
+                    if {selection.model_id for selection in plan.selections} != {
+                        model.id for model in parsed_ext.models
+                    }:
+                        raise ValueError("weight plan does not cover the declared models")
+                elif parsed_ext.asset_manifest_sha256 is not None and (
+                    parsed_ext.asset_manifest_sha256 != plan.asset_manifest_sha256()
+                ):
+                    # When top-level execution_mode is container, container asset_manifest_sha256
+                    # may differ from uv_venv weight_plan digest only if uv targets declare their own.
+                    if not any(
+                        rt.execution_mode == "uv_venv" and rt.asset_manifest_sha256 == plan.asset_manifest_sha256()
+                        for rt in parsed_ext.runtime_targets
+                    ):
+                        raise ValueError("weight plan requires a matching uv asset manifest digest")
             else:
                 parsed_ext = InferenceExtensionV1.model_validate(self.extension)
+            for rt in parsed_ext.runtime_targets:
+                eff_caps = rt.capabilities if rt.capabilities is not None else self.capabilities
+                eff_models = rt.models if rt.models is not None else parsed_ext.models
+                eff_compat = (
+                    rt.managed_model_compatibility
+                    if rt.managed_model_compatibility is not None
+                    else (
+                        parsed_ext.managed_model_compatibility
+                        if rt.device == parsed_ext.compute.device
+                        else []
+                    )
+                )
+                if ("managed_models" in eff_caps) != bool(eff_compat):
+                    raise ValueError(
+                        "runtime target managed_models capability and managed_model_compatibility must agree"
+                    )
+                if rt.weight_plan is not None:
+                    expected_digest = rt.weight_plan.asset_manifest_sha256()
+                    if rt.asset_manifest_sha256 is not None and rt.asset_manifest_sha256 != expected_digest:
+                        raise ValueError("runtime target weight_plan digest mismatch")
+                    if {s.model_id for s in rt.weight_plan.selections} != {m.id for m in eff_models}:
+                        raise ValueError("runtime target weight_plan does not cover its declared models")
+                elif rt.execution_mode == "uv_venv" and plan is not None:
+                    if rt.asset_manifest_sha256 is not None and rt.asset_manifest_sha256 != plan.asset_manifest_sha256():
+                        raise ValueError("runtime target asset_manifest_sha256 does not match extension weight_plan")
+                    if {s.model_id for s in plan.selections} != {m.id for m in eff_models}:
+                        raise ValueError("weight plan does not cover the runtime target declared models")
             if ("managed_models" in self.capabilities) != bool(
                 parsed_ext.managed_model_compatibility
             ):

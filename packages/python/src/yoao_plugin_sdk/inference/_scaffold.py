@@ -17,8 +17,8 @@ name = "my-color-region-plugin"
 version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
-    "yoao-plugin-sdk[inference]==0.1.0",
-    "yoao-sdk[protocol]==0.20.0",
+    "yoao-plugin-sdk[inference]==0.2.0",
+    "yoao-sdk[protocol]>=0.21.0,<0.22",
 ]
 
 [project.scripts]
