@@ -105,9 +105,6 @@ jobs:
           echo "is-prerelease=$is_pre" >> "$GITHUB_OUTPUT"
 
       - name: Verify Python and JS packages outside checkout
-        env:
-          CONTRACT_MANIFEST: ${{ vars.CONTRACT_MANIFEST_URL }}
-          CONTRACT_MANIFEST_SHA256: ${{ vars.CONTRACT_MANIFEST_SHA256 }}
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/dist-all"
@@ -121,17 +118,7 @@ jobs:
           uv pip install --python "$py" twine
           "$RUNNER_TEMP/verify-venv/bin/twine" check "${whl[0]}" "${sdist[0]}"
 
-          if ! uv pip install --python "$py" "yoao-sdk[protocol]>=0.20.0,<0.21" >/dev/null 2>&1; then
-            echo "yoao-sdk not yet on PyPI; falling back to CONTRACT_MANIFEST_URL for verification."
-            python3 scripts/fetch-contracts.py \
-              --manifest "$CONTRACT_MANIFEST" \
-              --sha256 "$CONTRACT_MANIFEST_SHA256" \
-              --package yoao-sdk \
-              --output "$RUNNER_TEMP/contracts"
-            contract_whl=("$RUNNER_TEMP"/contracts/yoao_sdk-*.whl)
-            uv pip install --python "$py" "${contract_whl[0]}[protocol]"
-          fi
-
+          uv pip install --python "$py" "yoao-sdk[protocol]>=0.20.0,<0.21"
           uv pip install --python "$py" "${whl[0]}[inference,mask,qualification,dev]"
           uv pip check --python "$py"
           "$RUNNER_TEMP/verify-venv/bin/yoao-plugin" version
