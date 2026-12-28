@@ -15,16 +15,22 @@ dependencies = [
     "pydantic>=2.5",
 ]
 
+[project.urls]
+Homepage = "https://github.com/YOAO-Labs/Plugin-SDK"
+Documentation = "https://yoao-labs.github.io/YOAO-Docs/plugins/sdk/"
+Repository = "https://github.com/YOAO-Labs/Plugin-SDK"
+Issues = "https://github.com/YOAO-Labs/Plugin-SDK/issues"
+
 [project.optional-dependencies]
 inference-runtime = [
-    "yoao-sdk[protocol]",
+    "yoao-sdk[protocol]>=0.20.0,<0.21",
     "httpx>=0.27",
     "fastapi>=0.110",
     "cryptography>=43.0.0",
     "pillow>=10.0",
 ]
 inference = [
-    "yoao-sdk[protocol]",
+    "yoao-sdk[protocol]>=0.20.0,<0.21",
     "httpx>=0.27",
     "fastapi>=0.115",
     "cryptography>=43.0.0",
