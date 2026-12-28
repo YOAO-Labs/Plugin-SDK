@@ -673,7 +673,7 @@ export function validateCatalogArtifacts(payload) {
   return payload;
 }
 
-function validateWeightPlanObject(plan, modelIds, expectedDigest, label) {
+function validateWeightPlanObject(plan, label) {
   assertPlainObject(plan, label);
   assertAllowedKeys(plan, new Set(["weights", "selections"]), label);
   if (
@@ -703,7 +703,8 @@ function validateWeightPlanObject(plan, modelIds, expectedDigest, label) {
     assertAllowedKeys(selection, new Set(["model_id", "variants", "asset_free", "assets"]), `${label} selection`);
     assertPlainObject(selection.variants, `${label} variants`);
     const key = serializeCanonicalJson([selection.model_id, selection.variants], label);
-    if (!modelIds.has(selection.model_id) || selections.has(key) ||
+    if (typeof selection.model_id !== "string" || !selection.model_id || selection.model_id.length > 128 ||
+        selection.model_id.trim() !== selection.model_id || selections.has(key) ||
         Object.entries(selection.variants).flat().some(v => typeof v !== "string" || !v || v !== v.trim()) ||
         selection.asset_free !== false || !Array.isArray(selection.assets) || !selection.assets.length) {
       throw new Error(`invalid ${label} model selection`);
@@ -722,29 +723,75 @@ function validateWeightPlanObject(plan, modelIds, expectedDigest, label) {
       referenced.add(asset.path);
     }
   }
-  const canonical = serializeCanonicalJson(plan, label).replace(/[^\x20-\x7e]/g,
+  if (referenced.size !== weights.size) {
+    throw new Error(`${label} does not match declared assets`);
+  }
+  const canonical = serializeCanonicalJson(plan, label, true).replace(/[^\x20-\x7e]/g,
     c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-  const computedDigest = createHash("sha256").update(canonical).digest("hex");
-  if (selected.size !== modelIds.size || referenced.size !== weights.size) {
-    throw new Error(`${label} does not match declared models or assets`);
-  }
-  if (expectedDigest !== undefined && expectedDigest !== null && computedDigest !== expectedDigest) {
-    throw new Error(`${label} does not match declared models, assets, or digest`);
-  }
-  return computedDigest;
+  return { modelIds: selected, digest: createHash("sha256").update(canonical).digest("hex") };
 }
 
-function validateWeightPlan(ext, modelIds) {
-  const hasUvTarget = Array.isArray(ext.runtime_targets) && ext.runtime_targets.some(t => t && t.execution_mode === "uv_venv");
-  if ((ext.execution_mode !== "uv_venv" && !hasUvTarget) || ext.weights !== undefined) {
-    throw new Error("invalid uv weight_plan");
+function validatePlanModels(plan, modelIds, label) {
+  if (plan.modelIds.size !== modelIds.size) {
+    throw new Error(`${label} does not cover the declared models`);
+  }
+  for (const id of modelIds) {
+    if (!plan.modelIds.has(id)) {
+      throw new Error(`${label} does not cover model ${id}`);
+    }
+  }
+}
+
+function validateExtensionWeightPlan(ext, plan, modelIds) {
+  if (ext.weights !== undefined) {
+    throw new Error("weight_plan and weights cannot both be declared");
   }
   if (ext.execution_mode === "uv_venv") {
-    validateWeightPlanObject(ext.weight_plan, modelIds, ext.asset_manifest_sha256, "weight_plan");
+    if (ext.asset_manifest_sha256 !== plan.digest) {
+      throw new Error("weight_plan requires a matching extension.asset_manifest_sha256 digest");
+    }
+    validatePlanModels(plan, modelIds, "weight_plan");
+    return;
+  }
+  const needsTargetDigest = ext.asset_manifest_sha256 != null && ext.asset_manifest_sha256 !== plan.digest;
+  if (!ext.runtime_targets?.some(target =>
+    target.execution_mode === "uv_venv" && (!needsTargetDigest || target.asset_manifest_sha256 === plan.digest)
+  )) {
+    throw new Error("weight_plan requires a uv_venv runtime target with a matching digest");
   }
 }
 
-function validateRuntimeTarget(target, ext, manifest, seenCaps, baseModelIds, label) {
+function validateManagedModelCompatibility(compat, device, label) {
+  if (!Array.isArray(compat)) {
+    throw new Error(`${label} must be an array`);
+  }
+  for (const item of compat) {
+    assertPlainObject(item, `${label} entry`);
+    assertAllowedKeys(item, COMPAT_KEYS, `${label} entry`);
+    if (
+      typeof item.framework !== "string" ||
+      !item.framework ||
+      item.framework.length > 64 ||
+      item.framework.trim() !== item.framework
+    ) {
+      throw new Error(`${label}.framework must be canonical`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(item, "format") || item.format === undefined) {
+      throw new Error(`${label}.format is required (use null for native checkpoints)`);
+    }
+    if (
+      item.format !== null &&
+      (typeof item.format !== "string" || !item.format || item.format.length > 64 || item.format.trim() !== item.format)
+    ) {
+      throw new Error(`${label}.format must be null or canonical string`);
+    }
+    if (item.runtime_device !== device) {
+      throw new Error(`${label}.runtime_device must match the declared device (${device})`);
+    }
+  }
+}
+
+function validateRuntimeTarget(target, ext, extensionPlan, seenCaps, baseModelIds, label) {
   assertPlainObject(target, label);
   assertAllowedKeys(target, RUNTIME_TARGET_KEYS, label);
   if (!TARGET_EXECUTION_MODES.includes(target.execution_mode)) {
@@ -813,6 +860,14 @@ function validateRuntimeTarget(target, ext, manifest, seenCaps, baseModelIds, la
       throw new Error(`${label} managed_evaluation requires managed_models`);
     }
   }
+  if (target.managed_model_compatibility != null) {
+    validateManagedModelCompatibility(target.managed_model_compatibility, target.device, `${label}.managed_model_compatibility`);
+  }
+  const effCompat = target.managed_model_compatibility ??
+    (target.device === ext.compute.device ? ext.managed_model_compatibility : undefined);
+  if (effCaps.has("managed_models") !== Boolean(effCompat?.length)) {
+    throw new Error(`${label} managed_models capability and managed_model_compatibility must agree`);
+  }
   let effModelIds = baseModelIds;
   if (target.models !== undefined && target.models !== null) {
     if (!Array.isArray(target.models) || target.models.length === 0 || target.models.length > 128) {
@@ -845,13 +900,18 @@ function validateRuntimeTarget(target, ext, manifest, seenCaps, baseModelIds, la
       throw new Error(`${label}.asset_manifest_sha256 must be a 64-char lowercase hex sha256`);
     }
   }
-  if (target.weight_plan !== undefined && target.weight_plan !== null) {
-    if (target.execution_mode !== "uv_venv") {
-      throw new Error(`${label}.weight_plan is only supported for uv_venv`);
+  if (target.execution_mode === "uv_venv") {
+    const plan = target.weight_plan == null
+      ? extensionPlan
+      : validateWeightPlanObject(target.weight_plan, `${label}.weight_plan`);
+    if (plan) {
+      if (target.asset_manifest_sha256 != null && target.asset_manifest_sha256 !== plan.digest) {
+        throw new Error(`${label}.weight_plan digest mismatch`);
+      }
+      validatePlanModels(plan, effModelIds, `${label}.weight_plan`);
     }
-    validateWeightPlanObject(target.weight_plan, effModelIds, target.asset_manifest_sha256, `${label}.weight_plan`);
-  } else if (target.execution_mode === "uv_venv" && ext.weight_plan !== undefined) {
-    validateWeightPlanObject(ext.weight_plan, effModelIds, target.asset_manifest_sha256, `${label} extension.weight_plan`);
+  } else if (target.weight_plan != null) {
+    throw new Error(`${label}.weight_plan is only supported for uv_venv`);
   }
 }
 
@@ -941,42 +1001,15 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
       }
     }
   }
-  const compat = ext.managed_model_compatibility === undefined ? [] : ext.managed_model_compatibility;
-  if (!Array.isArray(compat)) {
-    throw new Error("managed_model_compatibility must be an array");
-  }
-  for (const item of compat) {
-    assertPlainObject(item, "managed_model_compatibility entry");
-    assertAllowedKeys(item, COMPAT_KEYS, "managed_model_compatibility entry");
-    if (
-      typeof item.framework !== "string" ||
-      !item.framework ||
-      item.framework.length > 64 ||
-      item.framework.trim() !== item.framework
-    ) {
-      throw new Error("managed_model_compatibility.framework must be canonical");
-    }
-    if (!Object.prototype.hasOwnProperty.call(item, "format") || item.format === undefined) {
-      throw new Error("managed_model_compatibility.format is required (use null for native checkpoints)");
-    }
-    if (
-      item.format !== null &&
-      (typeof item.format !== "string" || !item.format || item.format.length > 64 || item.format.trim() !== item.format)
-    ) {
-      throw new Error("managed_model_compatibility.format must be null or canonical string");
-    }
-    if (item.runtime_device !== "cpu" && item.runtime_device !== "cuda" && item.runtime_device !== "mps") {
-      throw new Error("managed_model_compatibility.runtime_device must be 'cpu', 'cuda', or 'mps'");
-    }
-    if (item.runtime_device !== ext.compute.device) {
-      throw new Error("managed_model_compatibility.runtime_device must match compute.device");
-    }
+  const compat = ext.managed_model_compatibility;
+  if (compat !== undefined) {
+    validateManagedModelCompatibility(compat, ext.compute.device, "managed_model_compatibility");
   }
 
   if (!seenCaps.has("inference")) {
     throw new Error("inference manifest must include 'inference' capability");
   }
-  if (seenCaps.has("managed_models") !== (compat.length > 0)) {
+  if (seenCaps.has("managed_models") !== Boolean(compat?.length)) {
     throw new Error("managed_models capability and managed_model_compatibility declarations must agree");
   }
   if (seenCaps.has("managed_evaluation") && !seenCaps.has("managed_models")) {
@@ -1002,13 +1035,16 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
       validateCatalogTargetArtifact(target, "extension.target_artifacts");
     }
   }
+  const extensionPlan = ext.weight_plan === undefined
+    ? undefined
+    : validateWeightPlanObject(ext.weight_plan, "weight_plan");
   if (ext.runtime_targets !== undefined) {
     if (!Array.isArray(ext.runtime_targets) || ext.runtime_targets.length > 64) {
       throw new Error("extension.runtime_targets must be an array with at most 64 entries");
     }
     const seenRuntimeTargets = new Set();
     for (const target of ext.runtime_targets) {
-      validateRuntimeTarget(target, ext, manifest, seenCaps, modelIds, "extension.runtime_targets");
+      validateRuntimeTarget(target, ext, extensionPlan, seenCaps, modelIds, "extension.runtime_targets");
       const rtKey = `${target.execution_mode}|${target.os ?? "linux"}|${target.arch}|${target.device}`;
       if (seenRuntimeTargets.has(rtKey)) {
         throw new Error(`duplicate runtime_targets entry: ${rtKey}`);
@@ -1025,8 +1061,8 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     }
   }
 
-  if (ext.weight_plan !== undefined) {
-    validateWeightPlan(ext, modelIds);
+  if (extensionPlan) {
+    validateExtensionWeightPlan(ext, extensionPlan, modelIds);
   }
 
   if (executionMode === "container") {
@@ -1065,7 +1101,7 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
   }
 }
 
-function serializeCanonicalJson(value, label) {
+function serializeCanonicalJson(value, label, omitNullFields = false) {
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return JSON.stringify(value);
   }
@@ -1081,7 +1117,7 @@ function serializeCanonicalJson(value, label) {
       if (!(i in value)) {
         throw new Error(`${label} must not contain sparse arrays`);
       }
-      items.push(serializeCanonicalJson(value[i], label));
+      items.push(serializeCanonicalJson(value[i], label, omitNullFields));
     }
     return `[${items.join(",")}]`;
   }
@@ -1090,10 +1126,11 @@ function serializeCanonicalJson(value, label) {
     if (proto !== Object.prototype && proto !== null) {
       throw new Error(`${label} must contain plain JSON values`);
     }
-    const keys = Object.keys(value).sort();
-    const parts = keys.map(
-      (key) => `${JSON.stringify(key)}:${serializeCanonicalJson(value[key], label)}`,
-    );
+    const parts = [];
+    for (const key of Object.keys(value).sort()) {
+      if (omitNullFields && value[key] === null) continue;
+      parts.push(`${JSON.stringify(key)}:${serializeCanonicalJson(value[key], label, omitNullFields)}`);
+    }
     return `{${parts.join(",")}}`;
   }
   throw new Error(`${label} contains unsupported JSON value`);

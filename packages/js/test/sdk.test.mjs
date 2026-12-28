@@ -815,10 +815,8 @@ test("yoao-trainer/v1 validators and canonicalJsonDigest enforce frozen contract
   );
 });
 
-test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () => {
-  assert.ok(INFERENCE_EXECUTION_MODES.includes("uv_venv"));
-
-  const uvManifest = validateManifest({
+function uvInferenceManifest() {
+  return {
     manifest_schema: EXTENSION_MANIFEST_SCHEMA,
     extension_point: "inference",
     plugin_id: "yoao.rapidocr",
@@ -847,20 +845,115 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
       pools: { ocr: { cap: 3 } },
       compute: { device: "cpu", gpu_memory_mb: 0 },
     },
-  });
-  assert.equal(uvManifest.extension.execution_mode, "uv_venv");
+  };
+}
+
+function ocrWeightPlan() {
   const asset = { path: "models/ocr.bin", size_bytes: 1, sha256: DIGEST_A };
-  const plan = {
+  return {
     weights: [{ ...asset, id: "ocr", license: "Apache-2.0", auth_scope: "public",
       redistributable: true, source_url: "https://example.com/ocr.bin" }],
     selections: [{ model_id: "ocr-e2e", variants: {}, asset_free: false, assets: [asset] }],
   };
-  const portable = structuredClone(uvManifest);
+}
+
+function withRuntimeTarget(manifest, overrides) {
+  const target = {
+    execution_mode: "uv_venv",
+    arch: "amd64",
+    device: "cpu",
+    entrypoint: manifest.entrypoint,
+    ...overrides,
+  };
+  return { ...manifest, extension: { ...manifest.extension, runtime_targets: [target] } };
+}
+
+test("top-level uv_venv weight plans require a matching digest", () => {
+  const portable = uvInferenceManifest();
+  const plan = ocrWeightPlan();
   portable.extension.weight_plan = plan;
+  assert.throws(() => validateManifest(portable), /digest/);
+  portable.extension.asset_manifest_sha256 = null;
+  assert.throws(() => validateManifest(portable), /digest/);
+  portable.extension.asset_manifest_sha256 = DIGEST_B;
+  assert.throws(() => validateManifest(portable), /digest/);
   portable.extension.asset_manifest_sha256 = canonicalJsonDigest(plan);
+  plan.weights[0].license_terms = null;
+  const asset = plan.selections[0].assets[0];
   assert.equal(validateManifest(portable).extension.weight_plan.weights[0].path, asset.path);
   asset.sha256 = DIGEST_B;
   assert.throws(() => validateManifest(portable), /pinned weight/);
+});
+
+test("uv runtime targets can omit a local or inherited plan digest but cannot contradict it", () => {
+  const plan = ocrWeightPlan();
+  const digest = canonicalJsonDigest(plan);
+  const inherited = uvInferenceManifest();
+  inherited.extension.weight_plan = plan;
+  inherited.extension.asset_manifest_sha256 = digest;
+  for (const [manifest, target] of [[uvInferenceManifest(), { weight_plan: plan }], [inherited, {}]]) {
+    validateManifest(withRuntimeTarget(manifest, target));
+    validateManifest(withRuntimeTarget(manifest, { ...target, asset_manifest_sha256: null }));
+    assert.throws(
+      () => validateManifest(withRuntimeTarget(manifest, { ...target, asset_manifest_sha256: DIGEST_B })),
+      /digest/,
+    );
+  }
+
+  const models = [{ ...inherited.extension.models[0], id: "other" }];
+  assert.throws(() => validateManifest(withRuntimeTarget(inherited, { models })), /model/);
+  const local = ocrWeightPlan();
+  local.selections[0].model_id = "other";
+  validateManifest(withRuntimeTarget(inherited, { models, weight_plan: local }));
+
+  inherited.extension.execution_mode = "container";
+  inherited.resource = { memory_mb: 2048 };
+  inherited.extension.asset_manifest_sha256 = DIGEST_B;
+  assert.throws(() => validateManifest(withRuntimeTarget(inherited, {})), /digest/);
+  validateManifest(withRuntimeTarget(inherited, { asset_manifest_sha256: digest }));
+});
+
+test("runtime targets validate managed model entries against their own device", () => {
+  const manifest = uvInferenceManifest();
+  const entry = { framework: "onnxruntime", format: "onnx", runtime_device: "cpu" };
+  const check = (entries) => validateManifest(withRuntimeTarget(manifest, {
+    capabilities: ["inference", "managed_models"],
+    managed_model_compatibility: entries,
+  }));
+  check([entry]);
+  assert.throws(() => check([{ ...entry, runtime_device: "cuda" }]), /runtime_device/);
+  assert.throws(() => check(undefined), /managed_models/);
+  assert.throws(() => check(entry), /array/);
+  assert.throws(() => check([{ ...entry, unexpected: true }]), /unexpected key/);
+  assert.throws(() => check([{ ...entry, framework: " ort" }]), /framework/);
+  assert.throws(() => check([{ ...entry, format: " " }]), /format/);
+  assert.throws(() => check([{ framework: "ort", runtime_device: "cpu" }]), /format is required/);
+});
+
+test("runtime targets inherit capabilities across devices but compatibility only on the same device", () => {
+  const manifest = uvInferenceManifest();
+  const entry = { framework: "torch", format: null, runtime_device: "cpu" };
+  const check = (overrides) => validateManifest(withRuntimeTarget(manifest, overrides));
+  assert.throws(() => check({ managed_model_compatibility: [entry] }), /managed_models/);
+  manifest.capabilities.push("managed_models");
+  manifest.extension.managed_model_compatibility = [entry];
+  check({});
+  check({ capabilities: null, managed_model_compatibility: null });
+  assert.throws(() => check({ managed_model_compatibility: [] }), /managed_models/);
+  assert.throws(() => check({ capabilities: ["inference"] }), /managed_models/);
+  check({ capabilities: ["inference"], managed_model_compatibility: [] });
+
+  const cuda = { device: "cuda", gpu_memory_mb: 1024 };
+  assert.throws(() => check(cuda), /managed_models/);
+  check({ ...cuda, capabilities: ["inference"] });
+  check({ ...cuda, managed_model_compatibility: [{ ...entry, runtime_device: "cuda" }] });
+});
+
+test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () => {
+  assert.ok(INFERENCE_EXECUTION_MODES.includes("uv_venv"));
+
+  const uvManifest = validateManifest(uvInferenceManifest());
+  assert.equal(uvManifest.extension.execution_mode, "uv_venv");
 
   assert.throws(
     () =>
