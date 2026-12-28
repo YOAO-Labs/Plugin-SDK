@@ -17,7 +17,7 @@ on:
           - testpypi
           - pypi-and-npm
       ref:
-        description: "Plugin-SDK git ref or tag (blank uses workflow ref)"
+        description: "Plugin-SDK commit SHA or tag on the workflow branch (blank uses the workflow commit)"
         required: false
         default: ""
         type: string
@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sdk-release-publish-${{ inputs.ref || github.ref_name }}
+  group: sdk-release-publish-${{ inputs.target == 'dry-run' && github.run_id || 'registries' }}
   cancel-in-progress: false
 
 jobs:
@@ -45,31 +45,53 @@ jobs:
       js-version: ${{ steps.meta.outputs.js-version }}
       tag-name: ${{ steps.meta.outputs.tag-name }}
       is-prerelease: ${{ steps.meta.outputs.is-prerelease }}
+      bundle-sha: ${{ steps.meta.outputs.bundle-sha }}
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
     steps:
       - name: Checkout Plugin-SDK
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref_name }}
-          fetch-depth: 1
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve dispatch to a commit on the workflow branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SDK_REF: ${{ inputs.ref }}
+          TARGET: ${{ inputs.target }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" != dry-run && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Dispatch publication from the default branch."
+            exit 1
+          fi
+          if [[ -n "$SDK_REF" && "$SDK_REF" != "$GITHUB_REF_NAME" ]]; then
+            if [[ "$SDK_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+              SDK_REF="refs/tags/$SDK_REF"
+            elif [[ ! "$SDK_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Expected a full commit SHA or SDK version tag."
+              exit 1
+            fi
+            revision=$(git rev-parse --verify --end-of-options "$SDK_REF^{commit}")
+            git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+            git checkout --detach "$revision"
+          fi
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - uses: astral-sh/setup-uv@v6
+          python-version: "3.12"
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Validate versions and build Python + JS distributions
         id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ inputs.ref || github.ref_name }}
         run: |
           set -euo pipefail
-          sdk_sha=$(git rev-parse --verify HEAD^{commit})
+          sdk_sha=$(git rev-parse --verify 'HEAD^{commit}')
           py_ver=$(python3 -c 'import ast, pathlib; tree = ast.parse(pathlib.Path("packages/python/src/yoao_plugin_sdk/_version.py").read_text()); vals = {n.targets[0].id: n.value.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)}; print(vals["__version__"])')
           js_ver=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("packages/js/package.json", "utf8")).version)')
           expected_py_from_js=$(python3 -c 'import re, sys; v = sys.argv[1]; m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-rc\.(\d+))?", v); assert m, f"Unsupported JS version: {v}"; print(f"{m.group(1)}rc{m.group(2)}" if m.group(2) else m.group(1))' "$js_ver")
@@ -78,8 +100,8 @@ jobs:
             exit 1
           fi
           tag="v${js_ver}"
-          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" != "$tag" ]]; then
-            echo "::error::Tag '$REF_NAME' must match package version tag '$tag'"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' must match package version tag '$tag'"
             exit 1
           fi
           is_pre="false"
@@ -88,48 +110,55 @@ jobs:
           fi
 
           py_out="$RUNNER_TEMP/dist-python"
-          js_out="$RUNNER_TEMP/dist-js"
           bundle="$RUNNER_TEMP/dist-all"
-          mkdir -p "$py_out" "$js_out" "$bundle"
-
-          uv build --out-dir "$py_out" packages/python
-          (cd packages/js && npm pack --pack-destination "$js_out")
-          cp "$py_out"/*.whl "$py_out"/*.tar.gz "$js_out"/*.tgz "$bundle/"
-          (cd "$bundle" && sha256sum *.whl *.tar.gz *.tgz | sort -k2 > SHA256SUMS)
+          mkdir "$bundle" "$RUNNER_TEMP/sdist"
+          python -m pip install 'build==1.3.0' 'packaging==25.0' 'setuptools==80.9.0' 'wheel==0.45.1'
+          python scripts/build-sdk-artifacts.py --revision "$sdk_sha" --output "$py_out"
+          cp "$py_out"/yoao_plugin_sdk-"$py_ver"-*.whl "$bundle/"
+          sdist="yoao_plugin_sdk-$py_ver"
+          tar -xzf "$py_out/$sdist.tar.gz" -C "$RUNNER_TEMP/sdist"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct "$sdk_sha")" \
+            -C "$RUNNER_TEMP/sdist" -cf - "$sdist" | gzip -n > "$bundle/$sdist.tar.gz"
+          (cd packages/js && npm pack --ignore-scripts --pack-destination "$bundle")
+          (cd "$bundle" && sha256sum -- *.whl *.tar.gz *.tgz | sort -k2 > SHA256SUMS)
           cat "$bundle/SHA256SUMS"
 
-          echo "sdk-sha=$sdk_sha" >> "$GITHUB_OUTPUT"
-          echo "python-version=$py_ver" >> "$GITHUB_OUTPUT"
-          echo "js-version=$js_ver" >> "$GITHUB_OUTPUT"
-          echo "tag-name=$tag" >> "$GITHUB_OUTPUT"
-          echo "is-prerelease=$is_pre" >> "$GITHUB_OUTPUT"
+          {
+            echo "sdk-sha=$sdk_sha"
+            echo "python-version=$py_ver"
+            echo "js-version=$js_ver"
+            echo "tag-name=$tag"
+            echo "is-prerelease=$is_pre"
+            echo "bundle-sha=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)"
+            echo "artifact-name=plugin-sdk-all-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Verify Python and JS packages outside checkout
+      - name: Verify distributions and run checkout tests with the installed extras
+        env:
+          TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/dist-all"
           (cd "$bundle" && sha256sum --strict -c SHA256SUMS)
-
-          uv venv "$RUNNER_TEMP/verify-venv" --python 3.11
-          py="$RUNNER_TEMP/verify-venv/bin/python"
+          python -m venv "$RUNNER_TEMP/verify-venv"
+          export PATH="$RUNNER_TEMP/verify-venv/bin:$PATH"
+          python -m pip install twine
+          twine check "$bundle"/*.whl "$bundle"/*.tar.gz
+          if [[ "$TARGET" == dry-run || "$TARGET" == testpypi ]]; then
+            python -m pip install --no-deps --require-hashes -r scripts/protocol-requirements.lock
+          fi
           whl=("$bundle"/yoao_plugin_sdk-*.whl)
-          sdist=("$bundle"/yoao_plugin_sdk-*.tar.gz)
-
-          uv pip install --python "$py" twine
-          "$RUNNER_TEMP/verify-venv/bin/twine" check "${whl[0]}" "${sdist[0]}"
-
-          uv pip install --python "$py" "yoao-sdk[protocol]>=0.21.0,<0.22"
-          uv pip install --python "$py" "${whl[0]}[inference,mask,qualification,dev]"
-          uv pip check --python "$py"
-          "$RUNNER_TEMP/verify-venv/bin/yoao-plugin" version
-          "$py" -I -c '
+          python -m pip --isolated install --index-url https://pypi.org/simple "${whl[0]}[inference,mask,qualification,dev]"
+          python -m pip check
+          yoao-plugin version
+          python -I -c '
           from yoao_plugin_sdk.inference.runtime.plugin_service import install_plugin_boundary
           from yoao_plugin_sdk.inference.mask_utils import mask_to_polygon
           from yoao_inference_contract.plugin import parse_inference_manifest
           import numpy as np
           assert mask_to_polygon(np.zeros((8, 8), dtype=np.uint8)) == []
           '
-          "$RUNNER_TEMP/verify-venv/bin/pytest" --import-mode=importlib -q packages/python/tests
+          python -m pytest --import-mode=importlib -q packages/python/tests
 
           mkdir -p "$RUNNER_TEMP/js-verify"
           tar -xzf "$bundle"/yoao-plugin-sdk-*.tgz -C "$RUNNER_TEMP/js-verify"
@@ -139,47 +168,139 @@ jobs:
           "
           node --test packages/js/test/sdk.test.mjs
 
-      - name: Upload Python distribution artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-sdk-python
-          path: ${{ runner.temp }}/dist-python/
-          if-no-files-found: error
-          retention-days: 7
-
       - name: Upload combined release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: plugin-sdk-all
+          name: ${{ steps.meta.outputs.artifact-name }}
           path: ${{ runner.temp }}/dist-all/
           if-no-files-found: error
           retention-days: 7
+
+  preflight:
+    name: Check release tag and both registries before publishing
+    needs: build-and-verify
+    if: (github.event_name == 'push' || inputs.target == 'pypi-and-npm') && github.repository == 'YOAO-Labs/Plugin-SDK'
+    runs-on: ubuntu-latest
+    env: &release-env
+      TAG: ${{ needs.build-and-verify.outputs.tag-name }}
+      SDK_SHA: ${{ needs.build-and-verify.outputs.sdk-sha }}
+      PY_VER: ${{ needs.build-and-verify.outputs.python-version }}
+      JS_VER: ${{ needs.build-and-verify.outputs.js-version }}
+      IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is-prerelease }}
+      BUNDLE_SHA: ${{ needs.build-and-verify.outputs.bundle-sha }}
+    steps:
+      - &download
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-verify.outputs.artifact-name }}
+          path: dist
+      - &verify
+        name: Verify the tested bundle
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          echo "$BUNDLE_SHA  SHA256SUMS" | sha256sum --strict -c -
+          sha256sum -- *.whl *.tar.gz *.tgz | sort -k2 | diff SHA256SUMS -
+      - &check-tag
+        name: Reject a tag pointing at a different commit
+        id: tag
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          commit=$(awk 'END {print $1}' <<< "$remote")
+          if [[ "$commit" != "$SDK_SHA" && ( -n "$commit" || "$GITHUB_EVENT_NAME" == push ) ]]; then
+            echo "::error::Expected $TAG at $SDK_SHA, found ${commit:-no tag}"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - &check-pypi
+        name: Stage only missing Python distributions
+        id: python
+        shell: python
+        env:
+          INDEX: ${{ inputs.target == 'testpypi' && 'test.pypi.org' || 'pypi.org' }}
+        run: |
+          import json, os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          checksums = {}
+          for line in Path("dist/SHA256SUMS").read_text().splitlines():
+              digest, name = line.split()
+              if name.startswith("yoao_plugin_sdk-"):
+                  checksums[name] = digest
+          url = f"https://{os.environ['INDEX']}/pypi/yoao-plugin-sdk/{os.environ['PY_VER']}/json"
+          try:
+              with urlopen(url, timeout=30) as response:
+                  published = json.load(response)["urls"]
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              published = []
+          for artifact in published:
+              name = artifact["filename"]
+              if artifact["yanked"] or checksums.pop(name, None) != artifact["digests"]["sha256"]:
+                  raise SystemExit(f"Conflicting or yanked PyPI distribution: {name}")
+              print(f"Identical PyPI distribution already published: {name}")
+          if checksums:
+              Path("pending").mkdir()
+              for name in checksums:
+                  Path("dist", name).rename(Path("pending", name))
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("publish=true", file=output)
+      - &check-npm
+        name: Compare npm integrity with the tested tarball
+        id: npm
+        shell: python
+        run: |
+          import base64, hashlib, json, os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          version = os.environ["JS_VER"]
+          tarball = Path("dist", f"yoao-plugin-sdk-{version}.tgz")
+          integrity = "sha512-" + base64.b64encode(hashlib.sha512(tarball.read_bytes()).digest()).decode()
+          try:
+              with urlopen(f"https://registry.npmjs.org/@yoao%2fplugin-sdk/{version}", timeout=30) as response:
+                  published = json.load(response)
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("publish=true", file=output)
+          else:
+              if published["dist"]["integrity"] != integrity:
+                  raise SystemExit(f"Conflicting npm tarball for @yoao/plugin-sdk@{version}")
+              print(f"Identical npm tarball already published: {tarball.name}")
 
   publish-testpypi:
     name: Publish to TestPyPI
     needs: build-and-verify
     if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi' && github.repository == 'YOAO-Labs/Plugin-SDK'
     runs-on: ubuntu-latest
+    env: *release-env
     environment:
       name: testpypi
       url: https://test.pypi.org/p/yoao-plugin-sdk
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-sdk-python
-          path: dist
+      - *download
+      - *verify
+      - *check-pypi
       - name: Publish yoao-plugin-sdk to TestPyPI via OIDC
+        if: steps.python.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
-          packages-dir: dist
+          packages-dir: pending/
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build-and-verify
-    if: (github.event_name == 'push' || inputs.target == 'pypi-and-npm') && github.repository == 'YOAO-Labs/Plugin-SDK'
+    needs: [build-and-verify, preflight]
+    env: *release-env
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -187,19 +308,20 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-sdk-python
-          path: dist
+      - *download
+      - *verify
+      - *check-tag
+      - *check-pypi
       - name: Publish yoao-plugin-sdk to PyPI via OIDC
+        if: steps.python.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist
+          packages-dir: pending/
 
   publish-npm:
     name: Publish to npm
-    needs: build-and-verify
-    if: (github.event_name == 'push' || inputs.target == 'pypi-and-npm') && github.repository == 'YOAO-Labs/Plugin-SDK'
+    needs: [build-and-verify, preflight]
+    env: *release-env
     runs-on: ubuntu-latest
     environment:
       name: npm
@@ -208,59 +330,67 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.build-and-verify.outputs.sdk-sha }}
-          fetch-depth: 1
+      - *download
+      - *verify
+      - *check-tag
+      - *check-npm
       - uses: actions/setup-node@v4
+        if: steps.npm.outputs.publish == 'true'
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
       - name: Publish @yoao/plugin-sdk via npm OIDC Trusted Publishing
-        working-directory: packages/js
-        env:
-          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is-prerelease }}
+        if: steps.npm.outputs.publish == 'true'
         run: |
-          npm install -g npm@latest
+          set -euo pipefail
           tag="latest"
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             tag="next"
           fi
-          npm publish --provenance --access public --tag "$tag"
+          npm publish "./dist/yoao-plugin-sdk-$JS_VER.tgz" --registry https://registry.npmjs.org \
+            --provenance --access public --tag "$tag"
 
   publish-github-release:
     name: Create GitHub Release
     needs: [build-and-verify, publish-pypi, publish-npm]
-    if: always() && needs.build-and-verify.result == 'success' && (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped') && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') && github.repository == 'YOAO-Labs/Plugin-SDK' && (github.event_name == 'push' || inputs.publish_github_release == true)
+    if: >-
+      needs.publish-pypi.result == 'success' && needs.publish-npm.result == 'success' &&
+      github.repository == 'YOAO-Labs/Plugin-SDK' &&
+      (github.event_name == 'push' || (inputs.target == 'pypi-and-npm' && inputs.publish_github_release))
+    env: *release-env
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-sdk-all
-          path: dist
-      - name: Create GitHub Release with SHA256SUMS
+      - *download
+      - *verify
+      - *check-tag
+      - name: Reconcile release assets and publish the complete set
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build-and-verify.outputs.tag-name }}
-          PY_VER: ${{ needs.build-and-verify.outputs.python-version }}
-          JS_VER: ${{ needs.build-and-verify.outputs.js-version }}
-          SDK_SHA: ${{ needs.build-and-verify.outputs.sdk-sha }}
-          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is-prerelease }}
+          GH_REPO: ${{ github.repository }}
+          TAG_COMMIT: ${{ steps.tag.outputs.commit }}
+        working-directory: dist
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum --strict -c SHA256SUMS
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; skipping."
-            exit 0
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("Ambiguous release") else .[0] // empty end')
+          if [[ -n "$release" ]]; then
+            jq -e --arg sha "$SDK_SHA" --arg tag_commit "$TAG_COMMIT" \
+              'if .draft then .target_commitish == $sha else $tag_commit == $sha end' <<< "$release"
           fi
-          flags=(--repo "$GITHUB_REPOSITORY" --target "$SDK_SHA" --title "YOAO Plugin SDK ${TAG}")
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            flags+=(--prerelease)
-          else
-            flags+=(--latest)
+          missing=()
+          for file in *.whl *.tar.gz *.tgz SHA256SUMS; do
+            digest=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest' <<< "$release")
+            if [[ -z "$digest" ]]; then
+              missing+=("$file")
+            elif [[ "$digest" != "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ]]; then
+              echo "::error::Conflicting GitHub release asset: $file"
+              exit 1
+            fi
+          done
+          if [[ -z "$TAG_COMMIT" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SDK_SHA"
           fi
           notes=$(printf '%s\n' \
             "YOAO Plugin SDK \`${TAG}\`." \
@@ -270,4 +400,20 @@ jobs:
             "- JavaScript (npm): \`npm install @yoao/plugin-sdk@${JS_VER}\`" \
             "" \
             "Verify release attachments with \`sha256sum -c SHA256SUMS\`.")
-          gh release create "$TAG" "${flags[@]}" --notes "$notes" *.whl *.tar.gz *.tgz SHA256SUMS
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" --draft --verify-tag --target "$SDK_SHA" \
+              --title "YOAO Plugin SDK ${TAG}" --notes "$notes" --prerelease="$IS_PRERELEASE"
+          fi
+          if (( ${#missing[@]} )); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+          gh release download "$TAG" --dir "$RUNNER_TEMP/downloaded"
+          diff -qr . "$RUNNER_TEMP/downloaded"
+          if [[ -z "$release" ]] || jq -e '.draft' <<< "$release"; then
+            latest=true
+            if [[ "$IS_PRERELEASE" == true ]]; then
+              latest=false
+            fi
+            gh release edit "$TAG" --tag "$TAG" --draft=false --verify-tag --target "$SDK_SHA" \
+              --prerelease="$IS_PRERELEASE" --latest="$latest"
+          fi
