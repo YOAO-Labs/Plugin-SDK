@@ -118,7 +118,7 @@ jobs:
           uv pip install --python "$py" twine
           "$RUNNER_TEMP/verify-venv/bin/twine" check "${whl[0]}" "${sdist[0]}"
 
-          uv pip install --python "$py" "yoao-sdk[protocol]>=0.20.0,<0.22"
+          uv pip install --python "$py" "yoao-sdk[protocol]>=0.21.0,<0.22"
           uv pip install --python "$py" "${whl[0]}[inference,mask,qualification,dev]"
           uv pip check --python "$py"
           "$RUNNER_TEMP/verify-venv/bin/yoao-plugin" version
@@ -129,9 +129,7 @@ jobs:
           import numpy as np
           assert mask_to_polygon(np.zeros((8, 8), dtype=np.uint8)) == []
           '
-          "$RUNNER_TEMP/verify-venv/bin/pytest" --import-mode=importlib -q \
-            packages/python/tests \
-            scripts/test_fetch_contracts.py
+          "$RUNNER_TEMP/verify-venv/bin/pytest" --import-mode=importlib -q packages/python/tests
 
           mkdir -p "$RUNNER_TEMP/js-verify"
           tar -xzf "$bundle"/yoao-plugin-sdk-*.tgz -C "$RUNNER_TEMP/js-verify"

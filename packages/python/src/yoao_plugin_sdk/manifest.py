@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -59,7 +59,7 @@ INFERENCE_TASK_VALUES = (
     "tracker",
     "interactive_seg",
 )
-INFERENCE_CAPABILITIES = (
+InferenceCapability = Literal[
     "inference",
     "detection",
     "segmentation",
@@ -72,7 +72,8 @@ INFERENCE_CAPABILITIES = (
     "doc_layout",
     "managed_models",
     "managed_evaluation",
-)
+]
+INFERENCE_CAPABILITIES = get_args(InferenceCapability)
 
 PLUGIN_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 OCI_DIGEST_PATTERN = re.compile(
@@ -556,13 +557,13 @@ class InferenceRuntimeTargetV1(BaseModel):
     gpu_memory_mb: StrictInt = Field(default=0, ge=0)
     extras: list[StrictStr] = Field(default_factory=list, max_length=16)
     system_dependencies: list[StrictStr] = Field(default_factory=list, max_length=64)
-    capabilities: list[StrictStr] | None = None
+    capabilities: list[InferenceCapability] | None = None
     models: list[InferenceModelCapabilityV1] | None = None
     managed_model_compatibility: list[InferenceManagedModelCompatibilityV1] | None = None
     asset_manifest_sha256: StrictStr | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
-    weight_plan: dict[str, Any] | None = None
+    weight_plan: _WeightPlanV1 | None = None
 
     @field_validator("entrypoint")
     @classmethod
@@ -605,9 +606,6 @@ class InferenceRuntimeTargetV1(BaseModel):
                 raise ValueError("runtime target capabilities must contain 1..16 items")
             if len(set(self.capabilities)) != len(self.capabilities):
                 raise ValueError("runtime target capabilities must not contain duplicates")
-            invalid = set(self.capabilities) - frozenset(INFERENCE_CAPABILITIES)
-            if invalid:
-                raise ValueError(f"unsupported runtime target capabilities: {sorted(invalid)}")
             if "inference" not in self.capabilities:
                 raise ValueError("runtime target capabilities must include 'inference'")
             if "managed_evaluation" in self.capabilities and "managed_models" not in self.capabilities:
@@ -1008,11 +1006,10 @@ class ExtensionManifestV1(BaseModel):
                         "runtime target managed_models capability and managed_model_compatibility must agree"
                     )
                 if rt.weight_plan is not None:
-                    rt_plan = _WeightPlanV1.model_validate(rt.weight_plan)
-                    expected_digest = rt_plan.asset_manifest_sha256()
+                    expected_digest = rt.weight_plan.asset_manifest_sha256()
                     if rt.asset_manifest_sha256 is not None and rt.asset_manifest_sha256 != expected_digest:
                         raise ValueError("runtime target weight_plan digest mismatch")
-                    if {s.model_id for s in rt_plan.selections} != {m.id for m in eff_models}:
+                    if {s.model_id for s in rt.weight_plan.selections} != {m.id for m in eff_models}:
                         raise ValueError("runtime target weight_plan does not cover its declared models")
                 elif rt.execution_mode == "uv_venv" and plan is not None:
                     if rt.asset_manifest_sha256 is not None and rt.asset_manifest_sha256 != plan.asset_manifest_sha256():
