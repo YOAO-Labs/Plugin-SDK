@@ -6,7 +6,7 @@
   "homepage": "https://yoao-labs.github.io/YOAO-Docs/plugins/sdk/javascript",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YOAO-Labs/Plugin-SDK.git",
+    "url": "git+https://github.com/YOAO-Labs/Plugin-SDK.git",
     "directory": "packages/js"
   },
   "bugs": {
@@ -32,7 +32,7 @@
     }
   },
   "bin": {
-    "yoao-plugin-js": "./src/cli.mjs"
+    "yoao-plugin-js": "src/cli.mjs"
   },
   "scripts": {
     "test": "node --test test/sdk.test.mjs"
