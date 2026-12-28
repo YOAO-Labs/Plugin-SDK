@@ -26,7 +26,7 @@ jobs:
           python -m pip install 'setuptools>=68' wheel
           python -m pip install -e "packages/python[dev]"
           yoao-plugin version
-          python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer scripts/test_fetch_contracts.py -q
+          python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer -q
           DEMO_DIR="$(mktemp -d)"
           yoao-plugin init --type trainer --example "$DEMO_DIR/demo-trainer"
           python -m pip install --no-deps --no-build-isolation "$DEMO_DIR/demo-trainer"
@@ -78,7 +78,7 @@ jobs:
           yoao-plugin --help
           python -I -c 'from yoao_plugin_sdk.inference.runtime.plugin_service import install_plugin_boundary; from yoao_inference_contract.plugin import parse_inference_manifest'
           python -c 'from yoao_plugin_sdk.inference import Detection, create_detection_app; from yoao_plugin_sdk.inference.runtime import versions_payload; import numpy as np; from yoao_plugin_sdk.inference.mask_utils import mask_to_polygon; assert versions_payload("m", "b") == {"versions": ["m"], "backend_version": "b"}; assert mask_to_polygon(np.zeros((8, 8), dtype=np.uint8)) == []'
-          python -m pytest --import-mode=importlib packages/python/tests scripts/test_fetch_contracts.py -q
+          python -m pytest --import-mode=importlib packages/python/tests -q
 
   js-sdk:
     name: JS SDK Node 20

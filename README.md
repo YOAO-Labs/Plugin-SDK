@@ -40,7 +40,7 @@ Base `yoao-plugin-sdk`, `[mask]`, `[trainer]`, `[format]`, and `@yoao/plugin-sdk
 
 ### Python SDK
 
-Install the base Python SDK in editable mode from a local checkout, scaffold a plugin manifest, and run the core tests:
+Install directly from PyPI (`pip install yoao-plugin-sdk`), or install in editable mode from a local checkout to develop and run the core tests:
 
 ```sh
 python3 -m venv .venv
@@ -54,14 +54,14 @@ yoao-plugin trainer check --manifest ./my-trainer-plugin/manifest.json --entrypo
 yoao-plugin init --type format_adapter ./my-format-plugin
 yoao-plugin validate ./my-format-plugin/manifest.json
 yoao-plugin format check ./my-format-plugin
-python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer scripts/test_fetch_contracts.py
+python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer
 ```
 
 To test the mask utilities extra, install `packages/python[mask,dev]` and run `python -m pytest --import-mode=importlib packages/python/tests/mask_utils`. For package details, CLI subcommands, and inference extras, see [`packages/python/README.md`](packages/python/README.md).
 
 ### JavaScript and TypeScript SDK
 
-Run the `@yoao/plugin-sdk` test suite and CLI directly with Node.js `>=20` (no install step required):
+Install directly from npm (`npm install @yoao/plugin-sdk`), or run the test suite and CLI directly from a local checkout with Node.js `>=20`:
 
 ```sh
 node --test packages/js/test/sdk.test.mjs
@@ -79,9 +79,9 @@ For exports and CLI usage, see [`packages/js/README.md`](packages/js/README.md).
 | [YOAO-Plugins](https://github.com/YOAO-Labs/YOAO-Plugins) | Official plugin implementations maintained by YOAO-Labs |
 | [YOAO-Docs](https://github.com/YOAO-Labs/YOAO-Docs) | Official user guides, plugin development documentation, API references, and deployment guides |
 
-## Publishing paired SDK releases
+## Publishing SDK releases
 
-Run **Actions → SDK release publish** (`workflow_dispatch`) with `yoao_ref` (and optional `plugin_sdk_ref` / `tag_name`). Leaving `publish_release` unchecked builds and verifies the paired `yoao-sdk` and `yoao-plugin-sdk` wheels, `manifest.json`, `SHA256SUMS`, and `@yoao/plugin-sdk` tarball outside the checkout without creating a release. Setting `publish_release=true` creates the GitHub Release, verifies anonymous download readback byte-for-byte, and prints the `manifest.json` URL and SHA-256 in the workflow summary.
+Push a version tag `vX.Y.Z` (or run **Actions → SDK release publish** via `workflow_dispatch`). Leaving `publish_release` unchecked performs a dry-run build and verification of `yoao-plugin-sdk` (sdist + wheel), `@yoao/plugin-sdk` (tarball), and `SHA256SUMS`. Pushing a `vX.Y.Z` tag or setting `publish_release=true` publishes `yoao-plugin-sdk` to PyPI and `@yoao/plugin-sdk` to npm via OIDC Trusted Publishing and creates the GitHub Release archive with `SHA256SUMS`.
 
 ## License
 

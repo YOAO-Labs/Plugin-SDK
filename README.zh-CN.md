@@ -40,7 +40,7 @@ Python 3.10、3.11 或 3.12 插件均安装统一的 `yoao-plugin-sdk` 分发包
 
 ### Python SDK
 
-在本地仓库中以可编辑模式安装基础 Python SDK，生成插件模板并运行核心测试：
+可直接从 PyPI 安装（`pip install yoao-plugin-sdk`），或在本地仓库中以可编辑模式安装并运行核心测试：
 
 ```sh
 python3 -m venv .venv
@@ -54,14 +54,14 @@ yoao-plugin trainer check --manifest ./my-trainer-plugin/manifest.json --entrypo
 yoao-plugin init --type format_adapter ./my-format-plugin
 yoao-plugin validate ./my-format-plugin/manifest.json
 yoao-plugin format check ./my-format-plugin
-python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer scripts/test_fetch_contracts.py
+python -m pytest packages/python/tests/test_sdk.py packages/python/tests/test_format_adapter_sdk.py packages/python/tests/trainer
 ```
 
 如需测试掩码工具 extra，安装 `packages/python[mask,dev]` 后运行 `python -m pytest --import-mode=importlib packages/python/tests/mask_utils`。更多模块说明、CLI 子命令及推理 extra 用法请参阅 [`packages/python/README.zh-CN.md`](packages/python/README.zh-CN.md)。
 
 ### JavaScript / TypeScript SDK
 
-使用 Node.js `>=20` 可直接运行 `@yoao/plugin-sdk` 测试与 CLI（无需安装第三方依赖）：
+可直接从 npm 安装（`npm install @yoao/plugin-sdk`），或使用 Node.js `>=20` 直接在本地运行测试与 CLI：
 
 ```sh
 node --test packages/js/test/sdk.test.mjs
@@ -79,9 +79,9 @@ node packages/js/src/cli.mjs validate ./my-trainer-plugin/manifest.json
 | [YOAO-Plugins](https://github.com/YOAO-Labs/YOAO-Plugins) | YOAO-Labs 维护的官方插件实现 |
 | [YOAO-Docs](https://github.com/YOAO-Labs/YOAO-Docs) | 官方文档站，包含用户指南、插件开发文档、API 参考与部署指南 |
 
-## 发布配对 SDK 制品
+## 发布 SDK
 
-在 **Actions → SDK release publish**（`workflow_dispatch`）填写 `yoao_ref`（及可选的 `plugin_sdk_ref` / `tag_name`）。默认不勾选 `publish_release` 时，工作流仅在仓外构建并验证配对的 `yoao-sdk` / `yoao-plugin-sdk` wheel、`manifest.json`、`SHA256SUMS` 与 `@yoao/plugin-sdk` `.tgz` 包；勾选 `publish_release=true` 后自动创建 GitHub Release、匿名回读校验全部附件字节一致，并在 Summary 输出 `manifest.json` 链接与 SHA-256 摘要。
+推送版本标签 `vX.Y.Z`（或在 **Actions → SDK release publish** 手动触发 `workflow_dispatch`）。默认不勾选 `publish_release` 时仅做干跑构建与校验（`yoao-plugin-sdk` sdist/wheel、`@yoao/plugin-sdk` tarball 与 `SHA256SUMS`）；推送正式标签或勾选 `publish_release=true` 后通过 PyPI / npm OIDC Trusted Publishing 自动发布，并同步创建带 `SHA256SUMS` 的 GitHub Release。
 
 ## 许可证
 
