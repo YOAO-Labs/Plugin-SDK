@@ -128,8 +128,6 @@ export interface CatalogTargetArtifactV1 {
   execution_mode?: TargetExecutionMode;
   python_version?: string | null;
   artifact?: string | null;
-  package_url?: string | null;
-  package_sha256?: string | null;
   lockfile?: string | null;
   lockfile_sha256?: string | null;
   entrypoint?: string[] | null;
@@ -148,11 +146,29 @@ export interface CatalogArtifactsManifestV1 {
   target_artifacts: CatalogTargetArtifactV1[];
 }
 
+export interface InferenceRuntimeTargetV1 {
+  execution_mode: TargetExecutionMode;
+  os?: TargetOs;
+  arch: TargetArch;
+  device: "cpu" | "cuda" | "mps";
+  entrypoint: string[];
+  resource?: { memory_mb: number } | null;
+  gpu_memory_mb?: number;
+  extras?: string[];
+  system_dependencies?: string[];
+  capabilities?: InferenceCapability[] | null;
+  models?: InferenceModelCapabilityV1[] | null;
+  managed_model_compatibility?: InferenceManagedModelCompatibilityV1[] | null;
+  asset_manifest_sha256?: string | null;
+  weight_plan?: InferenceExtensionV1["weight_plan"];
+}
+
 export interface InferenceExtensionV1 {
   execution_mode: InferenceExecutionMode;
   models: InferenceModelCapabilityV1[];
   pools: Record<string, InferencePoolTopologyV1>;
   compute: InferenceComputeV1;
+  runtime_targets?: InferenceRuntimeTargetV1[];
   sdk_compatibility?: string | null;
   asset_manifest_sha256?: string | null;
   allowed_asset_sources?: string[];

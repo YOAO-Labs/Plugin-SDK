@@ -60,7 +60,7 @@ version = "0.1.0"
 description = "Runnable pure-Python CPU trainer example for yoao-trainer/v1."
 requires-python = ">=3.10"
 dependencies = [
-    "yoao-plugin-sdk[trainer]>=0.1.0",
+    "yoao-plugin-sdk[trainer]>=0.2.0",
 ]
 
 [project.scripts]

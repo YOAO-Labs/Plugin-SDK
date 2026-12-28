@@ -118,7 +118,7 @@ jobs:
           uv pip install --python "$py" twine
           "$RUNNER_TEMP/verify-venv/bin/twine" check "${whl[0]}" "${sdist[0]}"
 
-          uv pip install --python "$py" "yoao-sdk[protocol]>=0.20.0,<0.21"
+          uv pip install --python "$py" "yoao-sdk[protocol]>=0.20.0,<0.22"
           uv pip install --python "$py" "${whl[0]}[inference,mask,qualification,dev]"
           uv pip check --python "$py"
           "$RUNNER_TEMP/verify-venv/bin/yoao-plugin" version

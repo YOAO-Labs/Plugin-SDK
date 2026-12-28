@@ -86,7 +86,24 @@ const INFERENCE_EXTENSION_KEYS = new Set([
   "lockfile",
   "lockfile_sha256",
   "target_artifacts",
+  "runtime_targets",
   "weights",
+  "weight_plan",
+]);
+const RUNTIME_TARGET_KEYS = new Set([
+  "execution_mode",
+  "os",
+  "arch",
+  "device",
+  "entrypoint",
+  "resource",
+  "gpu_memory_mb",
+  "extras",
+  "system_dependencies",
+  "capabilities",
+  "models",
+  "managed_model_compatibility",
+  "asset_manifest_sha256",
   "weight_plan",
 ]);
 const CATALOG_WEIGHT_KEYS = new Set([
@@ -108,8 +125,6 @@ const CATALOG_TARGET_KEYS = new Set([
   "execution_mode",
   "python_version",
   "artifact",
-  "package_url",
-  "package_sha256",
   "lockfile",
   "lockfile_sha256",
   "entrypoint",
@@ -555,17 +570,6 @@ function validateCatalogTargetArtifact(target, label) {
       throw new Error(`${label}.artifact must not contain whitespace`);
     }
   }
-  if (target.package_url !== undefined && target.package_url !== null) {
-    validatePrintableText(target.package_url, 512, `${label}.package_url`);
-  }
-  if (target.package_sha256 !== undefined && target.package_sha256 !== null) {
-    if (typeof target.package_sha256 !== "string" || !SHA256_HEX_RE.test(target.package_sha256)) {
-      throw new Error(`${label}.package_sha256 must be a 64-char lowercase hex sha256`);
-    }
-    if (!target.package_url) {
-      throw new Error(`${label}.package_sha256 requires package_url`);
-    }
-  }
   if (target.lockfile !== undefined && target.lockfile !== null) {
     validateSafeRelativePath(target.lockfile, `${label}.lockfile`);
   }
@@ -669,24 +673,24 @@ export function validateCatalogArtifacts(payload) {
   return payload;
 }
 
-function validateWeightPlan(ext, modelIds) {
-  const plan = ext.weight_plan;
-  assertPlainObject(plan, "weight_plan");
-  assertAllowedKeys(plan, new Set(["weights", "selections"]), "weight_plan");
-  if (ext.execution_mode !== "uv_venv" || ext.weights !== undefined ||
-      !Array.isArray(plan.weights) || !plan.weights.length || plan.weights.length > 512 ||
-      !Array.isArray(plan.selections) || !plan.selections.length || plan.selections.length > 1024) {
-    throw new Error("invalid uv weight_plan");
+function validateWeightPlanObject(plan, modelIds, expectedDigest, label) {
+  assertPlainObject(plan, label);
+  assertAllowedKeys(plan, new Set(["weights", "selections"]), label);
+  if (
+    !Array.isArray(plan.weights) || !plan.weights.length || plan.weights.length > 512 ||
+    !Array.isArray(plan.selections) || !plan.selections.length || plan.selections.length > 1024
+  ) {
+    throw new Error(`invalid ${label}`);
   }
   const weights = new Map();
   const ids = new Set();
   for (const item of plan.weights) {
-    validateCatalogWeight(item, "weight_plan.weights");
+    validateCatalogWeight(item, `${label}.weights`);
     if (!item.path.startsWith("models/") || !item.sha256 || !item.source_url ||
         !item.auth_scope || !item.license || typeof item.redistributable !== "boolean" ||
         !Number.isSafeInteger(item.size_bytes) || item.size_bytes <= 0 ||
         weights.has(item.path) || ids.has(item.id)) {
-      throw new Error("weight_plan requires unique, pinned model assets");
+      throw new Error(`${label} requires unique, pinned model assets`);
     }
     weights.set(item.path, item);
     ids.add(item.id);
@@ -695,34 +699,159 @@ function validateWeightPlan(ext, modelIds) {
   const selected = new Set();
   const selections = new Set();
   for (const selection of plan.selections) {
-    assertPlainObject(selection, "weight_plan selection");
-    assertAllowedKeys(selection, new Set(["model_id", "variants", "asset_free", "assets"]), "weight_plan selection");
-    assertPlainObject(selection.variants, "weight_plan variants");
-    const key = serializeCanonicalJson([selection.model_id, selection.variants], "weight_plan");
+    assertPlainObject(selection, `${label} selection`);
+    assertAllowedKeys(selection, new Set(["model_id", "variants", "asset_free", "assets"]), `${label} selection`);
+    assertPlainObject(selection.variants, `${label} variants`);
+    const key = serializeCanonicalJson([selection.model_id, selection.variants], label);
     if (!modelIds.has(selection.model_id) || selections.has(key) ||
         Object.entries(selection.variants).flat().some(v => typeof v !== "string" || !v || v !== v.trim()) ||
         selection.asset_free !== false || !Array.isArray(selection.assets) || !selection.assets.length) {
-      throw new Error("invalid weight_plan model selection");
+      throw new Error(`invalid ${label} model selection`);
     }
     selections.add(key);
     selected.add(selection.model_id);
     const paths = new Set();
     for (const asset of selection.assets) {
-      assertPlainObject(asset, "weight_plan asset");
-      assertAllowedKeys(asset, new Set(["path", "size_bytes", "sha256"]), "weight_plan asset");
+      assertPlainObject(asset, `${label} asset`);
+      assertAllowedKeys(asset, new Set(["path", "size_bytes", "sha256"]), `${label} asset`);
       const weight = weights.get(asset.path);
       if (!weight || paths.has(asset.path) || asset.sha256 !== weight.sha256 || asset.size_bytes !== weight.size_bytes) {
-        throw new Error("weight_plan selection does not match pinned weight");
+        throw new Error(`${label} selection does not match pinned weight`);
       }
       paths.add(asset.path);
       referenced.add(asset.path);
     }
   }
-  const canonical = serializeCanonicalJson(plan, "weight_plan").replace(/[^\x20-\x7e]/g,
+  const canonical = serializeCanonicalJson(plan, label).replace(/[^\x20-\x7e]/g,
     c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-  if (selected.size !== modelIds.size || referenced.size !== weights.size ||
-      createHash("sha256").update(canonical).digest("hex") !== ext.asset_manifest_sha256) {
-    throw new Error("weight_plan does not match declared models, assets, or digest");
+  const computedDigest = createHash("sha256").update(canonical).digest("hex");
+  if (selected.size !== modelIds.size || referenced.size !== weights.size) {
+    throw new Error(`${label} does not match declared models or assets`);
+  }
+  if (expectedDigest !== undefined && expectedDigest !== null && computedDigest !== expectedDigest) {
+    throw new Error(`${label} does not match declared models, assets, or digest`);
+  }
+  return computedDigest;
+}
+
+function validateWeightPlan(ext, modelIds) {
+  const hasUvTarget = Array.isArray(ext.runtime_targets) && ext.runtime_targets.some(t => t && t.execution_mode === "uv_venv");
+  if ((ext.execution_mode !== "uv_venv" && !hasUvTarget) || ext.weights !== undefined) {
+    throw new Error("invalid uv weight_plan");
+  }
+  if (ext.execution_mode === "uv_venv") {
+    validateWeightPlanObject(ext.weight_plan, modelIds, ext.asset_manifest_sha256, "weight_plan");
+  }
+}
+
+function validateRuntimeTarget(target, ext, manifest, seenCaps, baseModelIds, label) {
+  assertPlainObject(target, label);
+  assertAllowedKeys(target, RUNTIME_TARGET_KEYS, label);
+  if (!TARGET_EXECUTION_MODES.includes(target.execution_mode)) {
+    throw new Error(`${label}.execution_mode unsupported: ${String(target.execution_mode)}`);
+  }
+  const osName = target.os === undefined ? "linux" : target.os;
+  if (!TARGET_OS_VALUES.includes(osName)) {
+    throw new Error(`${label}.os unsupported: ${String(osName)}`);
+  }
+  if (!TARGET_ARCH_VALUES.includes(target.arch)) {
+    throw new Error(`${label}.arch unsupported: ${String(target.arch)}`);
+  }
+  if (target.device !== "cpu" && target.device !== "cuda" && target.device !== "mps") {
+    throw new Error(`${label}.device unsupported: ${String(target.device)}`);
+  }
+  validateEntrypoint(target.entrypoint, label);
+  if (target.resource !== undefined && target.resource !== null) {
+    validateResource(target.resource, label);
+  }
+  const gpuMemoryMb = target.gpu_memory_mb === undefined ? 0 : target.gpu_memory_mb;
+  if (!Number.isInteger(gpuMemoryMb) || gpuMemoryMb < 0) {
+    throw new Error(`${label}.gpu_memory_mb must be a non-negative integer`);
+  }
+  if ((target.device === "cpu" || target.device === "mps") && gpuMemoryMb !== 0) {
+    throw new Error(`${label} ${target.device} must have gpu_memory_mb == 0`);
+  }
+  if (target.device === "cuda" && gpuMemoryMb <= 0) {
+    throw new Error(`${label} CUDA requires gpu_memory_mb > 0`);
+  }
+  if (target.extras !== undefined) {
+    validateCanonicalUniqueStrings(target.extras, `${label}.extras`);
+    if (target.extras.length > 16) {
+      throw new Error(`${label}.extras must contain at most 16 entries`);
+    }
+    if (target.execution_mode === "container" && target.extras.length > 0) {
+      throw new Error(`${label} container target must not declare uv extras`);
+    }
+  }
+  if (target.system_dependencies !== undefined) {
+    validateCanonicalUniqueStrings(target.system_dependencies, `${label}.system_dependencies`);
+    if (target.system_dependencies.length > 64) {
+      throw new Error(`${label}.system_dependencies must contain at most 64 entries`);
+    }
+  }
+  if (target.execution_mode === "container" && target.device === "mps") {
+    throw new Error(`${label} container target does not support MPS`);
+  }
+  let effCaps = seenCaps;
+  if (target.capabilities !== undefined && target.capabilities !== null) {
+    validateCanonicalUniqueStrings(target.capabilities, `${label}.capabilities`, { minLength: 1 });
+    if (target.capabilities.length > 16) {
+      throw new Error(`${label}.capabilities must contain 1..16 entries`);
+    }
+    const allowedCaps = CAPABILITIES_BY_POINT.inference;
+    effCaps = new Set();
+    for (const c of target.capabilities) {
+      if (!allowedCaps.has(c)) {
+        throw new Error(`${label} unsupported capability: ${c}`);
+      }
+      effCaps.add(c);
+    }
+    if (!effCaps.has("inference")) {
+      throw new Error(`${label}.capabilities must include 'inference'`);
+    }
+    if (effCaps.has("managed_evaluation") && !effCaps.has("managed_models")) {
+      throw new Error(`${label} managed_evaluation requires managed_models`);
+    }
+  }
+  let effModelIds = baseModelIds;
+  if (target.models !== undefined && target.models !== null) {
+    if (!Array.isArray(target.models) || target.models.length === 0 || target.models.length > 128) {
+      throw new Error(`${label}.models must contain 1..128 entries`);
+    }
+    effModelIds = new Set();
+    for (const model of target.models) {
+      assertPlainObject(model, `${label} model`);
+      assertAllowedKeys(model, MODEL_KEYS, `${label} model`);
+      if (typeof model.id !== "string" || !model.id || model.id.length > 128 || model.id.trim() !== model.id) {
+        throw new Error(`${label} model.id must be canonical`);
+      }
+      if (effModelIds.has(model.id)) {
+        throw new Error(`${label} duplicate model id: ${model.id}`);
+      }
+      effModelIds.add(model.id);
+      if (typeof model.task !== "string" || !INFERENCE_TASKS.has(model.task)) {
+        throw new Error(`${label} unsupported model task: ${String(model.task)}`);
+      }
+      if (typeof model.is_interactive !== "boolean") {
+        throw new Error(`${label} model.is_interactive must be boolean`);
+      }
+      validateCanonicalUniqueStrings(model.supported_prompts, `${label} model.supported_prompts`, { minLength: 1 });
+      validateCanonicalUniqueStrings(model.supported_inputs, `${label} model.supported_inputs`, { minLength: 1 });
+      validateCanonicalUniqueStrings(model.supported_geometric_outputs, `${label} model.supported_geometric_outputs`);
+    }
+  }
+  if (target.asset_manifest_sha256 !== undefined && target.asset_manifest_sha256 !== null) {
+    if (typeof target.asset_manifest_sha256 !== "string" || !SHA256_HEX_RE.test(target.asset_manifest_sha256)) {
+      throw new Error(`${label}.asset_manifest_sha256 must be a 64-char lowercase hex sha256`);
+    }
+  }
+  if (target.weight_plan !== undefined && target.weight_plan !== null) {
+    if (target.execution_mode !== "uv_venv") {
+      throw new Error(`${label}.weight_plan is only supported for uv_venv`);
+    }
+    validateWeightPlanObject(target.weight_plan, effModelIds, target.asset_manifest_sha256, `${label}.weight_plan`);
+  } else if (target.execution_mode === "uv_venv" && ext.weight_plan !== undefined) {
+    validateWeightPlanObject(ext.weight_plan, effModelIds, target.asset_manifest_sha256, `${label} extension.weight_plan`);
   }
 }
 
@@ -871,6 +1000,20 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
     }
     for (const target of ext.target_artifacts) {
       validateCatalogTargetArtifact(target, "extension.target_artifacts");
+    }
+  }
+  if (ext.runtime_targets !== undefined) {
+    if (!Array.isArray(ext.runtime_targets) || ext.runtime_targets.length > 64) {
+      throw new Error("extension.runtime_targets must be an array with at most 64 entries");
+    }
+    const seenRuntimeTargets = new Set();
+    for (const target of ext.runtime_targets) {
+      validateRuntimeTarget(target, ext, manifest, seenCaps, modelIds, "extension.runtime_targets");
+      const rtKey = `${target.execution_mode}|${target.os ?? "linux"}|${target.arch}|${target.device}`;
+      if (seenRuntimeTargets.has(rtKey)) {
+        throw new Error(`duplicate runtime_targets entry: ${rtKey}`);
+      }
+      seenRuntimeTargets.add(rtKey);
     }
   }
   if (ext.weights !== undefined) {
