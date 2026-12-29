@@ -362,11 +362,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Scaffolded trainer example plugin at {target}")
             return 0
         use_example = bool(args.example and args.extension_point == "inference")
+        doc = _template_manifest(args.extension_point, target.name)
         if use_example:
             from yoao_plugin_sdk.inference._scaffold import init_project
 
             try:
-                init_project(target)
+                init_project(
+                    target,
+                    plugin_id=doc["plugin_id"],
+                    version=doc["version"],
+                )
             except FileExistsError:
                 print(f"Refusing to overwrite existing directory {target}", file=sys.stderr)
                 return 1
@@ -376,7 +381,6 @@ def main(argv: list[str] | None = None) -> int:
         if manifest_path.exists():
             print(f"Refusing to overwrite existing {manifest_path}", file=sys.stderr)
             return 1
-        doc = _template_manifest(args.extension_point, target.name)
         if use_example:
             doc["entrypoint"] = [
                 "my-color-region-plugin",
@@ -386,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--port",
                 "8000",
             ]
+            doc["extension"]["models"][0]["supported_inputs"] = ["full_image", "crop"]
         manifest_path.write_text(
             json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )

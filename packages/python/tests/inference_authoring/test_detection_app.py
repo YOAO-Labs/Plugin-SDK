@@ -125,6 +125,40 @@ def test_unbound_setup_matches_health_without_managed_claims(device):
         }.intersection(setup)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_managed_setup_always_exposes_runtime_info_device(device):
+    from uuid import uuid4
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    registry_id = str(uuid4())
+    is_gpu = device != "cpu"
+    key = Ed25519PrivateKey.generate()
+    app = create_detection_app(
+        Provider(),
+        DetectionConfig(
+            device=device,
+            physical_gpu_uuid="GPU-123" if is_gpu else None,
+            catalog={"t": {}},
+            default_model="t",
+            plugin_identity={"plugin_id": "demo.detector", "version": "1.2"},
+            versions={"python": "3.12.0"},
+            expected_registry_id=registry_id,
+            expected_gpu_resource_id="local/GPU-123" if is_gpu else None,
+            verify_keyring={"local": key.public_key()} if is_gpu else {},
+            runtime_info=lambda: {"precision": "fp32"},
+        ),
+    )
+    with TestClient(app, headers={"Authorization": "Bearer " + TOKEN}) as client:
+        setup = client.get("/setup").json()
+        assert setup["registry_id"] == registry_id
+        assert setup["plugin_identity"] == {"plugin_id": "demo.detector", "version": "1.2"}
+        assert setup["runtime_info"] == {
+            "device": "cuda" if is_gpu else "cpu",
+            "runtime_versions": {"python": "3.12.0"},
+            "precision": "fp32",
+        }
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_direct_boot_header_fences_supervised_loopback_before_loading(monkeypatch, bound):
     from uuid import uuid4

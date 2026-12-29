@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 
-def init_project(directory: Path) -> None:
+def init_project(
+    directory: Path,
+    *,
+    plugin_id: str = "my-color-region-plugin",
+    version: str = "0.1.0",
+) -> None:
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "pyproject.toml").write_text(
-        """[build-system]
+        f"""[build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "my-color-region-plugin"
-version = "0.1.0"
+version = {json.dumps(version)}
 requires-python = ">=3.10"
 dependencies = [
-    "yoao-plugin-sdk[inference]==0.2.0",
+    "yoao-plugin-sdk[inference]==0.2.1",
     "yoao-sdk[protocol]>=0.21.0,<0.22",
 ]
 
@@ -31,17 +37,20 @@ py-modules = ["my_color_region_plugin"]
         encoding="utf-8",
     )
     (directory / "my_color_region_plugin.py").write_text(
-        '''"""CPU color-region algorithm example, not a pretrained model."""
+        f'''"""CPU color-region algorithm example, not a pretrained model."""
 from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import os
 from typing import Any
 
 from PIL import ImageChops
 from PIL.Image import Image
 from yoao_plugin_sdk.inference import Detection, DetectionConfig, DetectionModel, create_detection_app
 import uvicorn
+
+PLUGIN_IDENTITY = {{"plugin_id": {json.dumps(plugin_id)}, "version": {json.dumps(version)}}}
 
 
 class ColorRegionModel:
@@ -78,6 +87,18 @@ class Provider:
         return ColorRegionModel()
 
 
+def build_app(*, device: str = "cpu", bind_host: str | None = None):
+    config = DetectionConfig(
+        device=device,
+        catalog={{"colors": {{}}}},
+        default_model="colors",
+        series="color-region",
+        plugin_identity=PLUGIN_IDENTITY,
+        expected_registry_id=os.environ.get("YOAO_PLUGIN_REGISTRY_ID") or None,
+    )
+    return create_detection_app(Provider(), config, bind_host=bind_host)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CPU color-region detection demo")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -86,10 +107,12 @@ def main() -> None:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    config = DetectionConfig(device=args.device, catalog={"colors": {}},
-                             default_model="colors", series="color-region")
-    app = create_detection_app(Provider(), config, bind_host=args.host)
+    app = build_app(device=args.device, bind_host=args.host)
     uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
 ''',
         encoding="utf-8",
     )
