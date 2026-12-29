@@ -7,8 +7,8 @@ import time
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from yoao_protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
-from yoao_protocol_v2.lifecycle import (
+from yoao.contracts.protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
+from yoao.contracts.protocol_v2.lifecycle import (
     AdmissionScope,
     AdmissionTokenClaims,
     LifecycleGate,
@@ -38,7 +38,7 @@ from yoao_plugin_sdk.inference.runtime import (
     Unknown,
 )
 from yoao_plugin_sdk.inference.runtime.gpu_lifecycle import _DrainRecord
-from yoao_protocol_v2.lifecycle import BoundLifecycleIdentity
+from yoao.contracts.protocol_v2.lifecycle import BoundLifecycleIdentity
 
 
 def _pool(build=None, cleanup=None):

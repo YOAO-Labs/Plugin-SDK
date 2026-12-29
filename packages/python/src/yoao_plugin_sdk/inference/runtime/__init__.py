@@ -73,6 +73,7 @@ from yoao_plugin_sdk.inference.runtime.perf_hud import (
 from yoao_plugin_sdk.inference.runtime.plugin_service import (
     direct_plugin_setup_fields,
     plugin_manifest_identity,
+    register_plugin_rpc_handlers,
 )
 from yoao_plugin_sdk.inference.runtime.tracker_sessions import (
     MANAGER_TRANSITIONS,
@@ -118,6 +119,7 @@ __all__ = [
     "EnforceOpen",
     "EnforceUnloading",
     "HostToolIconV1",
+    "register_plugin_rpc_handlers",
     "InferenceUiModeIconV1",
     "InferenceUiModeV1",
     "InstallProbe",

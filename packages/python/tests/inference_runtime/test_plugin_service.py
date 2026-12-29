@@ -6,7 +6,7 @@ from uuid import uuid4
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
-from yoao_protocol_v2.routing import (
+from yoao.contracts.protocol_v2.routing import (
     ROUTE_CONTROL_PATH,
     ROUTE_CONTROL_PROTOCOL,
     ROUTE_STATUS_PATH,

@@ -16,7 +16,7 @@ import uuid
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from yoao_protocol_v2.lifecycle import (
+from yoao.contracts.protocol_v2.lifecycle import (
     AdmissionScope,
     AdmissionTokenClaims,
     GPU_ADMISSION_TOKEN_HEADER,

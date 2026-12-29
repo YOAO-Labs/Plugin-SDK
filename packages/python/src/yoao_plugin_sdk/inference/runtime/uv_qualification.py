@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from yoao_lifecycle_contract import (
+from yoao.contracts.lifecycle import (
     MAX_UNLOADED_SPREAD_MB,
     MIN_WORKING_SET_RECOVERY_RATIO,
 )

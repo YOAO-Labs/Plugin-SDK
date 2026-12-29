@@ -31,6 +31,7 @@ from yoao_plugin_sdk.format_adapter import (
     _validate_format_id,
     _validate_group_id,
 )
+from yoao_plugin_sdk.ui_view import PluginUiManifestV1
 
 EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1"
 EXTENSION_POINTS = (
@@ -875,6 +876,7 @@ class ExtensionManifestV1(BaseModel):
     capabilities: list[StrictStr] = Field(min_length=1, max_length=16)
     resource: ExtensionResourceV1 | None = None
     extension: dict[str, Any] = Field(default_factory=dict)
+    ui: PluginUiManifestV1 | None = None
     artifact: StrictStr | None = None
     icon: StrictStr | None = None
 
@@ -955,6 +957,10 @@ class ExtensionManifestV1(BaseModel):
         invalid = set(self.capabilities) - allowed_caps
         if invalid:
             raise ValueError(f"unsupported capabilities for {self.extension_point}: {sorted(invalid)}")
+        if self.ui is not None and self.extension_point != "inference":
+            raise ValueError(
+                f"ui declaration is only supported for extension_point='inference', not {self.extension_point!r}"
+            )
         if self.extension_point == "inference":
             if "inference" not in self.capabilities:
                 raise ValueError("inference manifest must include 'inference' capability")
@@ -1063,6 +1069,10 @@ class ExtensionManifestV1(BaseModel):
                     raise ValueError("uv_venv inference manifest must not carry an OCI artifact")
             elif self.artifact is not None:
                 raise ValueError("direct inference manifest must not carry an OCI artifact")
+            if parsed_ext.execution_mode == "direct" and self.ui is not None:
+                raise ValueError(
+                    "direct inference manifest must not declare ui panels or RPC methods"
+                )
         elif self.extension_point == "format_adapter":
             if not self.entrypoint:
                 raise ValueError("format_adapter manifest requires entrypoint")

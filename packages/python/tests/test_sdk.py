@@ -1394,8 +1394,8 @@ def test_weight_plan_manifest_validates_without_inference_contract(monkeypatch) 
     real_import = builtins.__import__
 
     def _block_inference_contract(name, *args, **kwargs):
-        if name == "yoao_inference_contract" or name.startswith("yoao_inference_contract."):
-            raise ModuleNotFoundError("blocked yoao_inference_contract")
+        if name == "yoao.contracts.inference" or name.startswith("yoao.contracts.inference."):
+            raise ModuleNotFoundError("blocked yoao.contracts.inference")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _block_inference_contract)

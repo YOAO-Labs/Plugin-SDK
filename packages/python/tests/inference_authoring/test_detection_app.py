@@ -320,7 +320,7 @@ def test_malformed_body_returns_422_without_consuming_jti():
     from uuid import uuid4
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from yoao_plugin_sdk.inference.authoring.qualification import _sign
-    from yoao_protocol_v2.lifecycle import (
+    from yoao.contracts.protocol_v2.lifecycle import (
         AdmissionScope,
         GPU_ADMISSION_TOKEN_HEADER,
         GPU_GENERATION_HEADER,

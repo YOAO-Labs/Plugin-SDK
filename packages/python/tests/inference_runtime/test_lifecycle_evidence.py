@@ -9,7 +9,7 @@ from yoao_plugin_sdk.inference.runtime.lifecycle_evidence import (
     artifact_evidence,
     build_managed_lifecycle_evidence,
 )
-from yoao_lifecycle_contract import (
+from yoao.contracts.lifecycle import (
     REQUIRED_CONTRACT_CHECKS,
     memory_cycle_evidence,
     validate_managed_lifecycle_evidence,

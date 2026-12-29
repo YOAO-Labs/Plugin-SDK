@@ -243,6 +243,7 @@ export interface InferenceExtensionManifestV1 extends ExtensionManifestBaseV1 {
   entrypoint?: string[] | null;
   resource?: { memory_mb: number } | null;
   extension: InferenceExtensionV1;
+  ui?: PluginUiManifestV1 | null;
 }
 
 export interface TrainerExtensionManifestV1 extends ExtensionManifestBaseV1 {
@@ -553,3 +554,194 @@ export function validateTrainEvent(payload: unknown): TrainEventV1;
 export function validateTrainReceipt(payload: unknown): TrainReceiptV1;
 export function validatePreviewSpec(payload: unknown): PreviewSpecV1;
 export function validatePreviewReport(payload: unknown): PreviewReportV1;
+
+export type PluginUiContext =
+  | "annotate:image"
+  | "annotate:video"
+  | "review:image"
+  | "review:video";
+export type PluginUiTone = "neutral" | "info" | "positive" | "caution" | "danger";
+export type PluginUiAlertTone = "info" | "positive" | "caution" | "danger";
+
+export interface PluginUiRpcMethodV1 {
+  name: string;
+  description?: string | null;
+  read_only: true;
+  output_kind?: "ui_view";
+  view_protocol?: "yoao-ui-view/v1";
+  timeout_ms?: number;
+  input_schema?: Record<string, unknown>;
+}
+
+export interface PluginUiPanelV1 {
+  id: string;
+  title: string;
+  description?: string | null;
+  slot?: "workbench.inspector";
+  renderer?: "declarative";
+  view_protocol?: "yoao-ui-view/v1";
+  contexts: PluginUiContext[];
+  methods: string[];
+  initial_method: string;
+}
+
+export interface PluginUiManifestV1 {
+  panels: PluginUiPanelV1[];
+  rpc_methods: PluginUiRpcMethodV1[];
+}
+
+export type PluginUiActionV1 =
+  | { kind: "focus_annotation"; label: string; annotation_id: string; frame_index?: number }
+  | { kind: "seek_frame"; label: string; frame_index: number }
+  | {
+      kind: "invoke_rpc";
+      label: string;
+      method: string;
+      input?: Record<string, unknown>;
+      style?: "default" | "primary" | "ghost";
+    };
+
+export interface UiMetricItemV1 {
+  label: string;
+  value: string | number;
+  unit?: string;
+  tone?: PluginUiTone;
+}
+
+export interface UiKvItemV1 {
+  key: string;
+  value: string | number | boolean;
+  mono?: boolean;
+  tone?: PluginUiTone;
+}
+
+export interface UiTableColumnV1 {
+  key: string;
+  label: string;
+  align?: "left" | "right" | "center";
+  mono?: boolean;
+}
+
+export interface UiTableRowV1 {
+  id: string;
+  cells: Record<string, string | number | boolean | null>;
+  action?: PluginUiActionV1;
+  tone?: PluginUiTone;
+}
+
+export type PluginUiNodeV1 =
+  | { type: "metric_row"; items: UiMetricItemV1[] }
+  | { type: "kv_list"; title?: string; items: UiKvItemV1[] }
+  | {
+      type: "table";
+      title?: string;
+      columns: UiTableColumnV1[];
+      rows?: UiTableRowV1[];
+      empty_text?: string;
+    }
+  | {
+      type: "form";
+      title?: string;
+      submit_label: string;
+      method: string;
+      schema: Record<string, unknown>;
+      initial_values?: Record<string, unknown>;
+    }
+  | { type: "action_bar"; actions: PluginUiActionV1[] }
+  | { type: "alert"; tone?: PluginUiAlertTone; title: string; message?: string }
+  | { type: "markdown"; content: string }
+  | {
+      type: "section";
+      title: string;
+      description?: string;
+      collapsible?: boolean;
+      default_open?: boolean;
+      children: PluginUiNodeV1[];
+    };
+
+export interface PluginUiViewV1 {
+  protocol: "yoao-ui-view/v1";
+  title?: string;
+  summary?: string;
+  nodes: PluginUiNodeV1[];
+}
+
+export class UiViewValidationError extends Error {
+  readonly path: string;
+  readonly reason: string;
+  constructor(path: string, reason: string);
+}
+
+export function validatePluginUiIdentifier(value: unknown, path?: string): string;
+export function validateBoundedInputSchema(schema: unknown, path?: string): Record<string, unknown>;
+export function validatePluginUiManifest(ui: unknown, path?: string): PluginUiManifestV1;
+export function validateUiView(
+  payload: unknown,
+  options?: { allowedMethods?: readonly string[] },
+): PluginUiViewV1;
+export function focusAnnotation(
+  label: string,
+  annotationId: string,
+  options?: { frameIndex?: number },
+): Extract<PluginUiActionV1, { kind: "focus_annotation" }>;
+export function seekFrame(
+  label: string,
+  frameIndex: number,
+): Extract<PluginUiActionV1, { kind: "seek_frame" }>;
+export function invokeRpc(
+  label: string,
+  method: string,
+  options?: { input?: Record<string, unknown>; style?: "default" | "primary" | "ghost" },
+): Extract<PluginUiActionV1, { kind: "invoke_rpc" }>;
+export function metricItem(
+  label: string,
+  value: string | number,
+  options?: { unit?: string; tone?: PluginUiTone },
+): UiMetricItemV1;
+export function metricRow(items: UiMetricItemV1[]): Extract<PluginUiNodeV1, { type: "metric_row" }>;
+export function kvItem(
+  key: string,
+  value: string | number | boolean,
+  options?: { mono?: boolean; tone?: PluginUiTone },
+): UiKvItemV1;
+export function kvList(
+  items: UiKvItemV1[],
+  options?: { title?: string },
+): Extract<PluginUiNodeV1, { type: "kv_list" }>;
+export function tableColumn(
+  key: string,
+  label: string,
+  options?: { align?: "left" | "right" | "center"; mono?: boolean },
+): UiTableColumnV1;
+export function tableRow(
+  id: string,
+  cells: Record<string, string | number | boolean | null>,
+  options?: { action?: PluginUiActionV1; tone?: PluginUiTone },
+): UiTableRowV1;
+export function table(
+  columns: UiTableColumnV1[],
+  rows?: UiTableRowV1[],
+  options?: { title?: string; emptyText?: string },
+): Extract<PluginUiNodeV1, { type: "table" }>;
+export function form(
+  method: string,
+  schema: Record<string, unknown>,
+  options: { submitLabel: string; title?: string; initialValues?: Record<string, unknown> },
+): Extract<PluginUiNodeV1, { type: "form" }>;
+export function actionBar(
+  actions: PluginUiActionV1[],
+): Extract<PluginUiNodeV1, { type: "action_bar" }>;
+export function alert(
+  title: string,
+  options?: { tone?: PluginUiAlertTone; message?: string },
+): Extract<PluginUiNodeV1, { type: "alert" }>;
+export function markdown(content: string): Extract<PluginUiNodeV1, { type: "markdown" }>;
+export function section(
+  title: string,
+  children: PluginUiNodeV1[],
+  options?: { description?: string; collapsible?: boolean; defaultOpen?: boolean },
+): Extract<PluginUiNodeV1, { type: "section" }>;
+export function uiView(
+  nodes: PluginUiNodeV1[],
+  options?: { title?: string; summary?: string; allowedMethods?: readonly string[] },
+): PluginUiViewV1;

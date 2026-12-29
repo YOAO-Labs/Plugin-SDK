@@ -8,7 +8,7 @@ from yoao_plugin_sdk.inference.runtime.lifecycle_validation import (
     GPU_GENERATION_HEADER,
     exercise_lifecycle_fault_matrix,
 )
-from yoao_protocol_v2.lifecycle import (
+from yoao.contracts.protocol_v2.lifecycle import (
     GPU_ADMISSION_TOKEN_HEADER as CONTRACT_ADMISSION_HEADER,
     GPU_GENERATION_HEADER as CONTRACT_GENERATION_HEADER,
 )

@@ -9,11 +9,11 @@ from typing import Any, get_args
 import pytest
 from pydantic import ValidationError
 
-from yoao_inference_contract import plugin as platform_plugin
+from yoao.contracts.inference import plugin as platform_plugin
 from yoao_plugin_sdk import manifest as sdk_manifest
 from yoao_plugin_sdk.inference import runtime
 from yoao_plugin_sdk.inference.authoring.manifest import load_manifest
-from yoao_task_contract import Task
+from yoao.contracts.task import Task
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
@@ -278,7 +278,7 @@ def test_load_manifest_accepts_v1_layered_and_rejects_legacy_flat_and_filename(
 
 
 def test_inference_ui_modes_constants_and_schema_match_platform_contract() -> None:
-    from yoao_inference_contract import ui_modes as platform_ui
+    from yoao.contracts.inference import ui_modes as platform_ui
     from yoao_plugin_sdk.inference import ui_modes as sdk_ui
 
     assert sdk_ui.MAX_INFERENCE_UI_MODES == platform_ui.MAX_INFERENCE_UI_MODES
