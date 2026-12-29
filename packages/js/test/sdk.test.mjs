@@ -18,12 +18,17 @@ import {
   PREVIEW_MAX_SOURCE_BYTES,
   SHA256_PATTERN,
   TRAINER_PROTOCOL_VERSION,
+  bboxCandidate,
   canonicalJsonDigest,
+  patchSelectedAttributesBundle,
+  polygonCandidate,
+  proposeCandidatesBundle,
   readSecret,
   trainerEntrypointDigest,
   validateCatalogArtifacts,
   validateConfigResult,
   validateManifest,
+  validatePluginUiManifest,
   validatePreviewReport,
   validatePreviewSpec,
   validateSafeIconPath,
@@ -1228,4 +1233,87 @@ test("validateSafeIconPath and validateManifest enforce icon path contract acros
 
   assert.throws(() => validateSafeIconPath(123), /icon must be a string/);
   assert.throws(() => validateManifest({ ...baseByPoint.theme, icon: 123 }), /icon must be a string/);
+});
+
+test("proposal bundle builders and manifest proposal_methods enforce boundaries", () => {
+  const ui = validatePluginUiManifest({
+    panels: [
+      {
+        id: "inspect",
+        title: "QC",
+        contexts: ["annotate:image"],
+        methods: ["inspect"],
+        proposal_methods: ["propose_boxes", "patch_attrs"],
+        initial_method: "inspect",
+      },
+    ],
+    rpc_methods: [
+      { name: "inspect", read_only: true, output_kind: "ui_view" },
+      { name: "propose_boxes", read_only: false, output_kind: "proposal_bundle" },
+      { name: "patch_attrs", read_only: false, output_kind: "proposal_bundle" },
+    ],
+  });
+  assert.deepEqual(ui.panels[0].proposal_methods, ["propose_boxes", "patch_attrs"]);
+
+  assert.throws(
+    () =>
+      validatePluginUiManifest({
+        panels: [
+          {
+            id: "inspect",
+            title: "QC",
+            contexts: ["annotate:image"],
+            methods: ["inspect"],
+            proposal_methods: ["inspect"],
+            initial_method: "inspect",
+          },
+        ],
+        rpc_methods: [{ name: "inspect", read_only: true, output_kind: "ui_view" }],
+      }),
+    /must not overlap/,
+  );
+
+  const candBundle = proposeCandidatesBundle({
+    candidates: [
+      bboxCandidate({ id: "c1", label: "car", x: 0.1, y: 0.2, w: 0.3, h: 0.4, score: 0.9 }),
+      polygonCandidate({
+        id: "c2",
+        label: "person",
+        points: [
+          [0.1, 0.1],
+          [0.3, 0.1],
+          [0.2, 0.4],
+        ],
+      }),
+    ],
+    request_id: "req-1",
+    source_revision: "rev-1",
+    title: "Rule candidates",
+  });
+  assert.equal(candBundle.protocol, "yoao-ui-proposal/v1");
+  assert.equal(candBundle.kind, "propose_candidates");
+  assert.equal(candBundle.candidates.length, 2);
+
+  const patchBundle = patchSelectedAttributesBundle({
+    annotation_id: "ann-1",
+    expected_version: 2,
+    attributes: { occluded: "none" },
+    request_id: "req-2",
+    source_revision: "rev-2",
+    reason: "Fill missing required attribute",
+  });
+  assert.equal(patchBundle.kind, "patch_selected_attributes");
+  assert.equal(patchBundle.patch.expected_version, 2);
+
+  assert.throws(
+    () =>
+      patchSelectedAttributesBundle({
+        annotation_id: "ann-1",
+        expected_version: 2,
+        attributes: { geometry: { type: "bbox" } },
+        request_id: "req-3",
+        source_revision: "rev-3",
+      }),
+    /forbidden system or geometry field/,
+  );
 });

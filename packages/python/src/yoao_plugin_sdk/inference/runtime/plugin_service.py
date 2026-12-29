@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from yoao.contracts.lifecycle import validate_managed_lifecycle_evidence
+from yoao.contracts.plugin.ui import validate_plugin_proposal_bundle
 from yoao_plugin_sdk.auth import verify_bearer_token
 from yoao_plugin_sdk.ui_view import (
     PLUGIN_UI_MAX_PAYLOAD_BYTES,
@@ -448,13 +449,22 @@ def register_plugin_rpc_handlers(
     app: FastAPI,
     handlers: Mapping[str, Callable[[dict[str, Any]], Any]],
     *,
+    proposal_handlers: Mapping[str, Callable[[dict[str, Any]], Any]] | None = None,
     allowed_methods: Sequence[str] | None = None,
 ) -> None:
-    """Mount controlled read-only POST /plugin-rpc/{method} handlers under plugin auth."""
+    """Mount controlled POST /plugin-rpc/{method} read-only view and proposal handlers under plugin auth."""
     validated_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
     for name, fn in handlers.items():
         clean_name = validate_plugin_ui_identifier(name, label="rpc handler name")
         validated_handlers[clean_name] = fn
+    validated_proposal_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    for name, fn in (proposal_handlers or {}).items():
+        clean_name = validate_plugin_ui_identifier(name, label="proposal handler name")
+        if clean_name in validated_handlers:
+            raise ValueError(
+                f"RPC method {clean_name!r} cannot be registered as both a read-only view and a proposal handler"
+            )
+        validated_proposal_handlers[clean_name] = fn
     allowed_list = (
         list(allowed_methods)
         if allowed_methods is not None
@@ -467,7 +477,12 @@ def register_plugin_rpc_handlers(
             clean_method = validate_plugin_ui_identifier(method, label="method")
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="Unknown plugin RPC method") from exc
-        handler = validated_handlers.get(clean_method)
+        is_proposal = clean_method in validated_proposal_handlers
+        handler = (
+            validated_proposal_handlers.get(clean_method)
+            if is_proposal
+            else validated_handlers.get(clean_method)
+        )
         if handler is None:
             raise HTTPException(status_code=404, detail="Unknown plugin RPC method")
         raw = await request.body()
@@ -483,10 +498,20 @@ def register_plugin_rpc_handlers(
         result = handler(payload)
         if hasattr(result, "__await__"):
             result = await result
-        try:
-            validated = validate_ui_view(result, allowed_methods=allowed_list)
-        except UiViewValidationError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if is_proposal:
+            try:
+                validated = validate_plugin_proposal_bundle(
+                    result,
+                    expected_request_id=str(payload.get("request_id") or ""),
+                    expected_source_revision=str(payload.get("source_revision") or ""),
+                ).model_dump(mode="json", exclude_none=True)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            try:
+                validated = validate_ui_view(result, allowed_methods=allowed_list)
+            except UiViewValidationError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
         plugin_ms = (time.perf_counter() - t_handler) * 1000.0
         return JSONResponse(
             status_code=200,

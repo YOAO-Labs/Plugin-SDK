@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 PLUGIN_UI_VIEW_PROTOCOL = "yoao-ui-view/v1"
+PLUGIN_UI_PROPOSAL_PROTOCOL = "yoao-ui-proposal/v1"
 PLUGIN_UI_SLOTS: tuple[str, ...] = ("workbench.inspector",)
 PLUGIN_UI_RENDERERS: tuple[str, ...] = ("declarative",)
 PLUGIN_UI_CONTEXTS: tuple[str, ...] = (
@@ -30,7 +31,7 @@ PLUGIN_UI_CONTEXTS: tuple[str, ...] = (
     "review:image",
     "review:video",
 )
-PLUGIN_UI_RPC_OUTPUT_KINDS: tuple[str, ...] = ("ui_view",)
+PLUGIN_UI_RPC_OUTPUT_KINDS: tuple[str, ...] = ("ui_view", "proposal_bundle")
 PLUGIN_UI_NODE_TYPES: tuple[str, ...] = (
     "section",
     "kv_list",
@@ -77,7 +78,8 @@ PluginUiContext = Literal[
     "review:image",
     "review:video",
 ]
-PluginUiRpcOutputKind = Literal["ui_view"]
+PluginUiRpcOutputKind = Literal["ui_view", "proposal_bundle"]
+PluginUiProposalProtocol = Literal["yoao-ui-proposal/v1"]
 PluginUiTone = Literal["neutral", "info", "positive", "caution", "danger"]
 PluginUiAlertTone = Literal["info", "positive", "caution", "danger"]
 
@@ -384,9 +386,10 @@ class PluginUiRpcMethodV1(BaseModel):
         min_length=1, max_length=64, pattern=PLUGIN_UI_IDENTIFIER_PATTERN
     )
     description: StrictStr | None = None
-    read_only: Literal[True]
+    read_only: StrictBool
     output_kind: PluginUiRpcOutputKind = "ui_view"
     view_protocol: PluginUiViewProtocol = PLUGIN_UI_VIEW_PROTOCOL
+    proposal_protocol: PluginUiProposalProtocol | None = None
     timeout_ms: StrictInt = Field(default=5000, gt=0, le=PLUGIN_UI_MAX_TIMEOUT_MS)
     input_schema: dict[str, Any] = Field(
         default_factory=lambda: {
@@ -415,6 +418,23 @@ class PluginUiRpcMethodV1(BaseModel):
     def _validate_input_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
         return validate_bounded_input_schema(value, label="rpc_methods[].input_schema")
 
+    @model_validator(mode="after")
+    def _validate_intent(self) -> PluginUiRpcMethodV1:
+        if self.read_only is True:
+            if self.output_kind != "ui_view":
+                raise ValueError("read_only=true RPC methods must use output_kind='ui_view'")
+            if self.proposal_protocol is not None:
+                raise ValueError("read_only=true RPC methods must not declare proposal_protocol")
+        else:
+            if self.output_kind != "proposal_bundle":
+                raise ValueError("read_only=false RPC methods must use output_kind='proposal_bundle'")
+            if (
+                self.proposal_protocol is not None
+                and self.proposal_protocol != PLUGIN_UI_PROPOSAL_PROTOCOL
+            ):
+                raise ValueError(f"unsupported proposal_protocol {self.proposal_protocol!r}")
+        return self
+
 
 class PluginUiPanelV1(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -429,6 +449,9 @@ class PluginUiPanelV1(BaseModel):
     view_protocol: PluginUiViewProtocol = PLUGIN_UI_VIEW_PROTOCOL
     contexts: list[PluginUiContext] = Field(min_length=1, max_length=4)
     methods: list[StrictStr] = Field(min_length=1, max_length=PLUGIN_UI_MAX_RPC_METHODS)
+    proposal_methods: list[StrictStr] = Field(
+        default_factory=list, max_length=PLUGIN_UI_MAX_RPC_METHODS
+    )
     initial_method: StrictStr = Field(
         min_length=1, max_length=64, pattern=PLUGIN_UI_IDENTIFIER_PATTERN
     )
@@ -472,6 +495,17 @@ class PluginUiPanelV1(BaseModel):
             raise ValueError("panels[].methods must not contain duplicates")
         return validated
 
+    @field_validator("proposal_methods")
+    @classmethod
+    def _validate_proposal_methods(cls, value: list[str]) -> list[str]:
+        validated = [
+            validate_plugin_ui_identifier(item, label="panels[].proposal_methods[]")
+            for item in value
+        ]
+        if len(validated) != len(set(validated)):
+            raise ValueError("panels[].proposal_methods must not contain duplicates")
+        return validated
+
     @field_validator("initial_method")
     @classmethod
     def _validate_initial_method(cls, value: str) -> str:
@@ -483,6 +517,8 @@ class PluginUiPanelV1(BaseModel):
             raise ValueError(
                 f"panels[].initial_method {self.initial_method!r} must be listed in panels[].methods"
             )
+        if set(self.methods) & set(self.proposal_methods):
+            raise ValueError("panels[].proposal_methods must not overlap with panels[].methods")
         return self
 
 
@@ -517,6 +553,16 @@ class PluginUiManifestV1(BaseModel):
                 if method.view_protocol != panel.view_protocol:
                     raise ValueError(
                         f"ui.panels[{panel.id!r}] view_protocol does not match method {method_name!r}"
+                    )
+            for method_name in panel.proposal_methods:
+                method = method_map.get(method_name)
+                if method is None:
+                    raise ValueError(
+                        f"ui.panels[{panel.id!r}] references undeclared proposal method {method_name!r}"
+                    )
+                if method.read_only is not False or method.output_kind != "proposal_bundle":
+                    raise ValueError(
+                        f"ui.panels[{panel.id!r}] proposal method {method_name!r} must be read_only=false proposal_bundle"
                     )
         return self
 

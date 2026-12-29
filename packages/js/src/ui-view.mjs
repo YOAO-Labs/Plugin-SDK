@@ -1,4 +1,5 @@
 export const PLUGIN_UI_VIEW_PROTOCOL = "yoao-ui-view/v1";
+export const PLUGIN_UI_PROPOSAL_PROTOCOL = "yoao-ui-proposal/v1";
 export const PLUGIN_UI_SLOTS = Object.freeze(["workbench.inspector"]);
 export const PLUGIN_UI_RENDERERS = Object.freeze(["declarative"]);
 export const PLUGIN_UI_CONTEXTS = Object.freeze([
@@ -7,7 +8,7 @@ export const PLUGIN_UI_CONTEXTS = Object.freeze([
   "review:image",
   "review:video",
 ]);
-export const PLUGIN_UI_RPC_OUTPUT_KINDS = Object.freeze(["ui_view"]);
+export const PLUGIN_UI_RPC_OUTPUT_KINDS = Object.freeze(["ui_view", "proposal_bundle"]);
 export const PLUGIN_UI_NODE_TYPES = Object.freeze([
   "section",
   "kv_list",
@@ -357,6 +358,7 @@ const UI_PANEL_KEYS = new Set([
   "view_protocol",
   "contexts",
   "methods",
+  "proposal_methods",
   "initial_method",
 ]);
 const UI_RPC_METHOD_KEYS = new Set([
@@ -365,6 +367,7 @@ const UI_RPC_METHOD_KEYS = new Set([
   "read_only",
   "output_kind",
   "view_protocol",
+  "proposal_protocol",
   "timeout_ms",
   "input_schema",
 ]);
@@ -402,16 +405,30 @@ export function validatePluginUiManifest(ui, path = "ui") {
     if (m.description !== undefined && m.description !== null) {
       validateCanonicalText(m.description, 160, `${mPath}.description`);
     }
-    if (m.read_only !== true) {
-      throw new UiViewValidationError(`${mPath}.read_only`, "must be true in read-only UI contract");
+    if (typeof m.read_only !== "boolean") {
+      throw new UiViewValidationError(`${mPath}.read_only`, "must be a boolean");
     }
     const outputKind = m.output_kind === undefined ? "ui_view" : m.output_kind;
     if (!OUTPUT_KIND_SET.has(outputKind)) {
-      throw new UiViewValidationError(`${mPath}.output_kind`, "must be 'ui_view'");
+      throw new UiViewValidationError(`${mPath}.output_kind`, "must be 'ui_view' or 'proposal_bundle'");
+    }
+    if (m.read_only === true && outputKind !== "ui_view") {
+      throw new UiViewValidationError(`${mPath}.output_kind`, "read_only=true must use 'ui_view'");
+    }
+    if (m.read_only === false && outputKind !== "proposal_bundle") {
+      throw new UiViewValidationError(`${mPath}.output_kind`, "read_only=false must use 'proposal_bundle'");
     }
     const viewProtocol = m.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : m.view_protocol;
     if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
       throw new UiViewValidationError(`${mPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+    }
+    if (m.proposal_protocol !== undefined && m.proposal_protocol !== null) {
+      if (m.read_only === true) {
+        throw new UiViewValidationError(`${mPath}.proposal_protocol`, "not allowed on read_only=true method");
+      }
+      if (m.proposal_protocol !== PLUGIN_UI_PROPOSAL_PROTOCOL) {
+        throw new UiViewValidationError(`${mPath}.proposal_protocol`, `must be '${PLUGIN_UI_PROPOSAL_PROTOCOL}'`);
+      }
     }
     const timeoutMs = m.timeout_ms === undefined ? 5000 : m.timeout_ms;
     if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > PLUGIN_UI_MAX_TIMEOUT_MS) {
@@ -423,7 +440,7 @@ export function validatePluginUiManifest(ui, path = "ui") {
     if (m.input_schema !== undefined) {
       validateBoundedInputSchema(m.input_schema, `${mPath}.input_schema`);
     }
-    methodMap.set(name, { name, viewProtocol });
+    methodMap.set(name, { name, readOnly: m.read_only, outputKind, viewProtocol });
   }
 
   const seenPanelIds = new Set();
@@ -488,7 +505,49 @@ export function validatePluginUiManifest(ui, path = "ui") {
           `references undeclared RPC method ${methodName}`,
         );
       }
+      const methodInfo = methodMap.get(methodName);
+      if (methodInfo.readOnly !== true || methodInfo.outputKind !== "ui_view") {
+        throw new UiViewValidationError(
+          `${pPath}.methods[${m}]`,
+          `panel read-only method ${methodName} must be read_only=true ui_view`,
+        );
+      }
       seenMethods.add(methodName);
+    }
+    if (p.proposal_methods !== undefined) {
+      if (!Array.isArray(p.proposal_methods) || p.proposal_methods.length > PLUGIN_UI_MAX_RPC_METHODS) {
+        throw new UiViewValidationError(`${pPath}.proposal_methods`, "must be an array");
+      }
+      const seenProposalMethods = new Set();
+      for (let pm = 0; pm < p.proposal_methods.length; pm += 1) {
+        const pmName = validatePluginUiIdentifier(
+          p.proposal_methods[pm],
+          `${pPath}.proposal_methods[${pm}]`,
+        );
+        if (seenProposalMethods.has(pmName)) {
+          throw new UiViewValidationError(`${pPath}.proposal_methods[${pm}]`, `duplicate proposal method ${pmName}`);
+        }
+        if (seenMethods.has(pmName)) {
+          throw new UiViewValidationError(
+            `${pPath}.proposal_methods[${pm}]`,
+            `must not overlap with read-only methods (${pmName})`,
+          );
+        }
+        const pmInfo = methodMap.get(pmName);
+        if (!pmInfo) {
+          throw new UiViewValidationError(
+            `${pPath}.proposal_methods[${pm}]`,
+            `references undeclared proposal method ${pmName}`,
+          );
+        }
+        if (pmInfo.readOnly !== false || pmInfo.outputKind !== "proposal_bundle") {
+          throw new UiViewValidationError(
+            `${pPath}.proposal_methods[${pm}]`,
+            `proposal method ${pmName} must be read_only=false proposal_bundle`,
+          );
+        }
+        seenProposalMethods.add(pmName);
+      }
     }
     const initialMethod = validatePluginUiIdentifier(p.initial_method, `${pPath}.initial_method`);
     if (!seenMethods.has(initialMethod)) {

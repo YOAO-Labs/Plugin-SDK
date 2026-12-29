@@ -31,6 +31,7 @@ export {
   PLUGIN_UI_MAX_RPC_METHODS,
   PLUGIN_UI_MAX_TIMEOUT_MS,
   PLUGIN_UI_NODE_TYPES,
+  PLUGIN_UI_PROPOSAL_PROTOCOL,
   PLUGIN_UI_RENDERERS,
   PLUGIN_UI_RPC_OUTPUT_KINDS,
   PLUGIN_UI_SLOTS,
@@ -60,6 +61,15 @@ export {
   validatePluginUiManifest,
   validateUiView,
 } from "./ui-view.mjs";
+export {
+  FORBIDDEN_ATTRIBUTE_PATCH_KEYS,
+  PLUGIN_UI_PROPOSAL_MAX_CANDIDATES,
+  PLUGIN_UI_PROPOSAL_MAX_POLYGON_POINTS,
+  bboxCandidate,
+  patchSelectedAttributesBundle,
+  polygonCandidate,
+  proposeCandidatesBundle,
+} from "./proposals.mjs";
 export {
   PREVIEW_MAX_EDGE,
   PREVIEW_MAX_OUTPUTS,

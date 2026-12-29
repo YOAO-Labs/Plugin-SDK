@@ -563,15 +563,25 @@ export type PluginUiContext =
 export type PluginUiTone = "neutral" | "info" | "positive" | "caution" | "danger";
 export type PluginUiAlertTone = "info" | "positive" | "caution" | "danger";
 
-export interface PluginUiRpcMethodV1 {
-  name: string;
-  description?: string | null;
-  read_only: true;
-  output_kind?: "ui_view";
-  view_protocol?: "yoao-ui-view/v1";
-  timeout_ms?: number;
-  input_schema?: Record<string, unknown>;
-}
+export type PluginUiRpcMethodV1 =
+  | {
+      name: string;
+      description?: string | null;
+      read_only: true;
+      output_kind?: "ui_view";
+      view_protocol?: "yoao-ui-view/v1";
+      timeout_ms?: number;
+      input_schema?: Record<string, unknown>;
+    }
+  | {
+      name: string;
+      description?: string | null;
+      read_only: false;
+      output_kind: "proposal_bundle";
+      proposal_protocol?: "yoao-ui-proposal/v1";
+      timeout_ms?: number;
+      input_schema?: Record<string, unknown>;
+    };
 
 export interface PluginUiPanelV1 {
   id: string;
@@ -582,6 +592,7 @@ export interface PluginUiPanelV1 {
   view_protocol?: "yoao-ui-view/v1";
   contexts: PluginUiContext[];
   methods: string[];
+  proposal_methods?: string[];
   initial_method: string;
 }
 
@@ -745,3 +756,91 @@ export function uiView(
   nodes: PluginUiNodeV1[],
   options?: { title?: string; summary?: string; allowedMethods?: readonly string[] },
 ): PluginUiViewV1;
+
+export const PLUGIN_UI_PROPOSAL_PROTOCOL: "yoao-ui-proposal/v1";
+export const PLUGIN_UI_PROPOSAL_MAX_CANDIDATES: 500;
+export const PLUGIN_UI_PROPOSAL_MAX_POLYGON_POINTS: 512;
+export const FORBIDDEN_ATTRIBUTE_PATCH_KEYS: ReadonlySet<string>;
+
+export type ProposalCandidateGeometryV1 =
+  | { type: "bbox"; x: number; y: number; w: number; h: number }
+  | { type: "polygon"; points: [number, number][] };
+
+export interface ProposalCandidateV1 {
+  id: string;
+  label: string;
+  geometry: ProposalCandidateGeometryV1;
+  score?: number;
+  attributes?: Record<string, unknown>;
+  frame_index?: number;
+  summary?: string;
+}
+
+export interface ProposalAttributePatchV1 {
+  annotation_id: string;
+  expected_version: number;
+  attributes: Record<string, unknown>;
+  reason?: string;
+}
+
+export type ProposalBundleV1 =
+  | {
+      protocol: "yoao-ui-proposal/v1";
+      kind: "propose_candidates";
+      request_id: string;
+      source_revision: string;
+      title?: string;
+      summary?: string;
+      candidates: ProposalCandidateV1[];
+    }
+  | {
+      protocol: "yoao-ui-proposal/v1";
+      kind: "patch_selected_attributes";
+      request_id: string;
+      source_revision: string;
+      title?: string;
+      summary?: string;
+      patch: ProposalAttributePatchV1;
+    };
+
+export function bboxCandidate(params: {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  score?: number;
+  attributes?: Record<string, unknown>;
+  frame_index?: number;
+  summary?: string;
+}): ProposalCandidateV1;
+
+export function polygonCandidate(params: {
+  id: string;
+  label: string;
+  points: readonly (readonly [number, number])[];
+  score?: number;
+  attributes?: Record<string, unknown>;
+  frame_index?: number;
+  summary?: string;
+}): ProposalCandidateV1;
+
+export function proposeCandidatesBundle(params: {
+  candidates: readonly ProposalCandidateV1[];
+  request_id: string;
+  source_revision: string;
+  title?: string;
+  summary?: string;
+}): Extract<ProposalBundleV1, { kind: "propose_candidates" }>;
+
+export function patchSelectedAttributesBundle(params: {
+  annotation_id: string;
+  expected_version: number;
+  attributes: Record<string, unknown>;
+  request_id: string;
+  source_revision: string;
+  reason?: string;
+  title?: string;
+  summary?: string;
+}): Extract<ProposalBundleV1, { kind: "patch_selected_attributes" }>;
