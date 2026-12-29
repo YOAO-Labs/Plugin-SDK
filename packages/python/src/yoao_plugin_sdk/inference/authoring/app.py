@@ -112,18 +112,23 @@ def create_detection_app(
     )
 
     topology = {"models": {"cap": config.pool_capacity}}
+    device_family = "cpu" if config.device == "cpu" else "cuda"
     if config.expected_registry_id is None and config.plugin_identity:
         setup_fields = direct_plugin_setup_fields(
             config.plugin_identity["plugin_id"],
             config.plugin_identity["version"],
             topology,
             config.versions,
-            device="cpu" if config.device == "cpu" else "cuda",
+            device=device_family,
         )
     else:
         setup_fields = {
             "pool_topology": topology,
             "plugin_identity": dict(config.plugin_identity),
+            "runtime_info": {
+                "device": device_family,
+                "runtime_versions": dict(config.versions),
+            },
         }
     if config.expected_registry_id is not None:
         setup_fields.update(
@@ -447,7 +452,7 @@ def create_detection_app(
             "warmup_endpoint": True,
             "params": Params.model_json_schema(),
             "managed_model_compatibility": list(config.managed_model_compatibility),
-            "runtime_info": {**runtime_facts(), **setup_fields.get("runtime_info", {})},
+            "runtime_info": {**setup_fields.get("runtime_info", {}), **runtime_facts()},
         }
         if config.evictable_verified:
             result["managed_lifecycle"] = ManagedLifecycleCapabilities().model_dump(

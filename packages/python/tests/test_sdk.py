@@ -105,7 +105,9 @@ def test_cli_init_and_validate_all_extension_points(
     assert manifest.extension_point == extension_point
 
 
-def test_cli_version_and_inference_example_scaffold(tmp_path: Path) -> None:
+def test_cli_version_and_inference_example_scaffold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert cli_main(["version"]) == 0
     target = tmp_path / "demo-inference-example"
     assert cli_main(["init", "--type", "inference", "--example", str(target)]) == 0
@@ -123,6 +125,52 @@ def test_cli_version_and_inference_example_scaffold(tmp_path: Path) -> None:
         "8000",
     ]
     assert cli_main(["init", "--type", "inference", "--example", str(target)]) == 1
+
+    if importlib.util.find_spec("fastapi") is not None:
+        from fastapi.testclient import TestClient
+
+        spec = importlib.util.spec_from_file_location(
+            "demo_inference_example_mod", target / "my_color_region_plugin.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        token_file = tmp_path / "plugin.token"
+        token = "t" * 32
+        token_file.write_text(token, encoding="utf-8")
+        monkeypatch.setenv("YOAO_PLUGIN_TOKEN_FILE", str(token_file))
+        monkeypatch.delenv("YOAO_PLUGIN_REGISTRY_ID", raising=False)
+
+        with TestClient(
+            module.build_app(device="cpu", bind_host="127.0.0.1"),
+            headers={"Authorization": f"Bearer {token}"},
+        ) as direct_client:
+            direct_setup = direct_client.get("/setup").json()
+            assert direct_setup["plugin_identity"] == {
+                "plugin_id": manifest.plugin_id,
+                "version": manifest.version,
+            }
+            assert direct_setup["runtime_info"]["device"] == "cpu"
+            assert "registry_id" not in direct_setup
+
+        registry_id = "12345678-1234-4234-8234-123456789abc"
+        monkeypatch.setenv("YOAO_PLUGIN_REGISTRY_ID", registry_id)
+        with TestClient(
+            module.build_app(device="cpu", bind_host="127.0.0.1"),
+            headers={"Authorization": f"Bearer {token}"},
+        ) as managed_client:
+            managed_setup = managed_client.get("/setup").json()
+            assert managed_setup["plugin_identity"] == {
+                "plugin_id": manifest.plugin_id,
+                "version": manifest.version,
+            }
+            assert managed_setup["registry_id"] == registry_id
+            assert managed_setup["runtime_info"]["device"] == "cpu"
+            assert (
+                managed_setup["terminal_lifecycle"]["terminal_drain_endpoint"]
+                == "/lifecycle/terminal-drain"
+            )
 
 
 def test_cli_trainer_example_scaffold_and_trainer_check(

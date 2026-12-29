@@ -31,4 +31,4 @@ __all__ = [
     "scribbles_to_point_prompts",
     "validate_coco_rle",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
