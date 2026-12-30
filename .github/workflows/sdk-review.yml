@@ -23,4 +23,5 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
           REVISION: ${{ github.event.pull_request.head.sha }}
           ACTION: ${{ github.event.action }}
-        run: printf 'PR #%s · %s · %s\n' "$NUMBER" "$REVISION" "$ACTION" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          printf 'PR #%s · %s · %s\n' "$NUMBER" "$REVISION" "$ACTION" >> "$GITHUB_STEP_SUMMARY"
