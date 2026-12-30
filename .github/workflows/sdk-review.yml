@@ -1,6 +1,9 @@
 name: SDK review
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, edited, closed, reopened, ready_for_review, converted_to_draft]
   pull_request_review:
     types: [submitted, edited, dismissed]
   pull_request_review_comment:
@@ -10,12 +13,12 @@ permissions: {}
 
 jobs:
   notify:
-    name: Record SDK review
+    name: Record SDK PR event
     if: vars.SDK_GATE_ENABLED == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Record unprivileged review event for the default-branch listener
+      - name: Record PR activity for the default-branch listener
         env:
           NUMBER: ${{ github.event.pull_request.number }}
           REVISION: ${{ github.event.pull_request.head.sha }}
