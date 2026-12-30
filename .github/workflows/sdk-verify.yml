@@ -67,37 +67,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check out platform contracts candidate
-        uses: actions/checkout@v4
-        with:
-          repository: YOAO-Labs/YOAO
-          ref: 65c8778614b8760baa20d4543b48806b94cbd27c
-          path: platform-sdk
-          sparse-checkout: packages/python-sdk
-          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Verify released protocol lock
+      - name: Download the locked platform wheel
         run: |
-          python -m venv "$RUNNER_TEMP/released-sdk"
-          "$RUNNER_TEMP/released-sdk/bin/python" -m pip install --no-deps --require-hashes -r scripts/protocol-requirements.lock
-      - name: Build and install committed source-pair wheels
+          python -m pip download --only-binary=:all: --no-deps --require-hashes \
+            -r scripts/protocol-requirements.lock --dest "$RUNNER_TEMP/platform"
+      - name: Verify installed plugin against released contracts
         run: |
           python -m pip install 'build==1.3.0' 'packaging==25.0' 'setuptools==80.9.0' 'wheel==0.45.1'
-          python -m build --wheel --no-isolation --outdir "$RUNNER_TEMP/platform" platform-sdk/packages/python-sdk
           python scripts/build-sdk-artifacts.py --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/sdk"
-          platform=("$RUNNER_TEMP"/platform/yoao_sdk-*.whl)
-          plugin=("$RUNNER_TEMP"/sdk/yoao_plugin_sdk-*.whl)
-          python -m pip install "${platform[0]}" "${plugin[0]}[inference,mask,qualification,dev]"
-          python -m pip check
-      - name: Exercise unified Python SDK
-        working-directory: ${{ runner.temp }}
-        run: |
-          yoao-plugin --help
-          python -I -c 'from yoao_plugin_sdk.inference.runtime.plugin_service import install_plugin_boundary; from yoao.contracts.inference.plugin import parse_inference_manifest'
-          python -I -c 'from yoao_plugin_sdk.inference import Detection, create_detection_app; from yoao_plugin_sdk.inference.runtime import versions_payload; import numpy as np; from yoao_plugin_sdk.inference.mask_utils import mask_to_polygon; assert versions_payload("m", "b") == {"versions": ["m"], "backend_version": "b"}; assert mask_to_polygon(np.zeros((8, 8), dtype=np.uint8)) == []'
-          python -I -m pytest --import-mode=importlib "$GITHUB_WORKSPACE/packages/python/tests" -q
+          bash scripts/test-sdk-candidates.sh python \
+            "$RUNNER_TEMP"/platform/yoao_sdk-*.whl "$RUNNER_TEMP"/sdk/yoao_plugin_sdk-*.whl
 
   js-sdk:
     name: JS SDK Node 20
