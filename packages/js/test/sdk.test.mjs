@@ -39,7 +39,7 @@ import {
   validateTrainSpec,
   validateTrainerCapabilities,
   verifyBearerToken,
-} from "../src/index.mjs";
+} from "@yoao/plugin-sdk";
 
 const DIGEST_A = "a".repeat(64);
 const DIGEST_B = "b".repeat(64);
@@ -1068,7 +1068,7 @@ test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () 
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yoao-js-cli-"));
   try {
-    const cliPath = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+    const cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.resolve("@yoao/plugin-sdk")));
     const manifestPath = path.join(tmpDir, "manifest.json");
     const legacyPath = path.join(tmpDir, "yoao-plugin.json");
     fs.writeFileSync(manifestPath, JSON.stringify(uvManifest), "utf8");
