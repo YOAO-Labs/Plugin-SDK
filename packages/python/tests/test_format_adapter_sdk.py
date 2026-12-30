@@ -469,11 +469,7 @@ def test_cli_init_format_adapter_and_format_check_round_trip(
     assert stdout_report["checks"]["parse_import"]["evidence"]["item_count"] == 1
 
     # Run the scaffolded package's own pytest test file.
-    sdk_src = str(Path(__file__).resolve().parents[1] / "src")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(target / "src"), sdk_src, env.get("PYTHONPATH", "")]
-    ).rstrip(os.pathsep)
+    env = {**os.environ, "PYTHONPATH": str(target / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", str(target / "tests" / "test_adapter.py"), "-q"],
         cwd=str(target),
