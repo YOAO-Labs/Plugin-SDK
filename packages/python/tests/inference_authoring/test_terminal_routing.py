@@ -3,7 +3,7 @@ import base64
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_CONTROL_PROTOCOL
+from yoao.contracts.protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_CONTROL_PROTOCOL
 
 from yoao_plugin_sdk.inference.authoring import DetectionConfig, create_detection_app
 from .test_detection_app import Provider, TOKEN

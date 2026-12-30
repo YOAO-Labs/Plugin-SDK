@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+from contextvars import ContextVar
+from threading import Event
 from uuid import uuid4
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
-from yoao_protocol_v2.routing import (
+from yoao.contracts.protocol_v2.routing import (
     ROUTE_CONTROL_PATH,
     ROUTE_CONTROL_PROTOCOL,
     ROUTE_STATUS_PATH,
@@ -19,7 +23,9 @@ from yoao_plugin_sdk.inference.runtime.plugin_service import (
     load_plugin_token,
     plugin_lifecycle_options,
     plugin_setup_fields,
+    register_plugin_rpc_handlers,
 )
+from yoao_plugin_sdk.ui_view import markdown, ui_view
 
 _CLEAN_ENV_KEYS = (
     "YOAO_PLUGIN_TOKEN_FILE",
@@ -75,6 +81,46 @@ def _sample_app() -> FastAPI:
         return {"ok": True}
 
     return app
+
+
+@pytest.mark.parametrize("returns_awaitable", [False, True])
+@pytest.mark.asyncio
+async def test_sync_plugin_rpc_does_not_block_another_request(returns_awaitable: bool) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    title_prefix = ContextVar("title_prefix", default="")
+    title_prefix.set("RPC: ")
+
+    def view(title):
+        return ui_view([markdown(title)], title=title)
+
+    async def quick(payload):
+        return view(payload["title"])
+
+    def blocking(payload):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5), "Concurrent RPC never completed"
+        title = title_prefix.get() + payload["title"]
+        return quick({"title": title}) if returns_awaitable else view(title)
+
+    app = FastAPI()
+    register_plugin_rpc_handlers(app, {"blocking": blocking, "quick": quick})
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        pending = asyncio.create_task(client.post("/plugin-rpc/blocking", json={"title": "Slow"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            response = await client.post("/plugin-rpc/quick", json={"title": "Fast"})
+            assert response.status_code == 200
+            assert response.json()["title"] == "Fast"
+            assert not pending.done()
+        finally:
+            release.set()
+            response = await pending
+
+    assert response.status_code == 200
+    assert response.json()["title"] == "RPC: Slow"
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"])

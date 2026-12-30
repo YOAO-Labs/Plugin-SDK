@@ -6,7 +6,7 @@ import json
 import pytest
 
 from yoao_plugin_sdk.inference.runtime.plugin_service import plugin_verified_lifecycle
-from yoao_lifecycle_contract import REQUIRED_CONTRACT_CHECKS, memory_cycle_evidence
+from yoao.contracts.lifecycle import REQUIRED_CONTRACT_CHECKS, memory_cycle_evidence
 
 
 @pytest.fixture

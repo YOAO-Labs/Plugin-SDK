@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validatePluginUiManifest } from "./ui-view.mjs";
 
 export const EXTENSION_MANIFEST_SCHEMA = "yoao-extension-manifest/v1";
 export const INFERENCE_PROTOCOL_VERSION = "yoao-inference/v2";
@@ -69,6 +70,7 @@ const TOP_LEVEL_MANIFEST_KEYS = new Set([
   "capabilities",
   "resource",
   "extension",
+  "ui",
   "artifact",
   "icon",
 ]);
@@ -1371,6 +1373,15 @@ export function validateManifest(manifest) {
     if (Object.prototype.hasOwnProperty.call(manifest.extension, "source_tier")) {
       throw new Error("manifest must not self-declare source_tier");
     }
+  }
+  if (manifest.ui !== undefined && manifest.ui !== null) {
+    if (point !== "inference") {
+      throw new Error(`ui declaration is only supported for extension_point='inference', not '${point}'`);
+    }
+    if (manifest.extension?.execution_mode === "direct") {
+      throw new Error("direct inference manifest must not declare ui panels or RPC methods");
+    }
+    validatePluginUiManifest(manifest.ui, "ui");
   }
   if (point === "inference") {
     validateInferenceExtension(manifest.extension, manifest, seenCaps);

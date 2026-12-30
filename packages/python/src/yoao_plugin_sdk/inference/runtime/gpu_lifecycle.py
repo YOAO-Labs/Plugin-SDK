@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from yoao_protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
-from yoao_protocol_v2.lifecycle import (
+from yoao.contracts.protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
+from yoao.contracts.protocol_v2.lifecycle import (
     WORKLOAD_ADMISSION_SCOPES,
     AdmissionScope,
     AdmissionTokenClaims,

@@ -21,7 +21,7 @@ import httpx
 from fastapi import HTTPException
 
 if os.name == "nt":
-    from yoao_inference_contract import os_primitives
+    from yoao.contracts.inference import os_primitives
 else:
     import fcntl
 

@@ -11,7 +11,7 @@ import httpx
 import jwt
 import uvicorn
 from yoao_plugin_sdk.inference.runtime.plugin_service import load_plugin_token
-from yoao_protocol_v2.routing import (
+from yoao.contracts.protocol_v2.routing import (
     ROUTE_ADMISSION_AUDIENCE, ROUTE_ADMISSION_HEADER, ROUTE_ADMISSION_PROTOCOL,
     ROUTE_CONTROL_PATH, ROUTE_CONTROL_PROTOCOL,
 )

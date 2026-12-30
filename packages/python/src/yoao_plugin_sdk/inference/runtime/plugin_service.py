@@ -7,18 +7,29 @@ import ipaddress
 import json
 import os
 import re
+import time
+from contextvars import copy_context
 from importlib.metadata import Distribution
+from inspect import isawaitable, iscoroutinefunction
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from yoao_lifecycle_contract import validate_managed_lifecycle_evidence
+from yoao.contracts.lifecycle import validate_managed_lifecycle_evidence
+from yoao.contracts.plugin.ui import validate_plugin_proposal_bundle
 from yoao_plugin_sdk.auth import verify_bearer_token
+from yoao_plugin_sdk.inference.runtime.managed_pool import run_blocking_until_complete
+from yoao_plugin_sdk.ui_view import (
+    PLUGIN_UI_MAX_PAYLOAD_BYTES,
+    UiViewValidationError,
+    validate_plugin_ui_identifier,
+    validate_ui_view,
+)
 from yoao_plugin_sdk.manifest import load_manifest_file
-from yoao_protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
-from yoao_protocol_v2.lifecycle import (
+from yoao.contracts.protocol_v2.errors import LifecycleErrorCode, LifecycleHTTPError
+from yoao.contracts.protocol_v2.lifecycle import (
     DIRECT_BOOT_ID_HEADER,
     GPU_ADMISSION_TOKEN_HEADER,
     GPU_GENERATION_HEADER,
@@ -26,9 +37,9 @@ from yoao_protocol_v2.lifecycle import (
     TerminalDrainRequest,
     parse_gpu_admission_header_values,
 )
-from yoao_protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
-from yoao_protocol_v2.routing_runtime import BackendRoutingController, install_backend_routing_controller
-from yoao_protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
+from yoao.contracts.protocol_v2.routing import ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH
+from yoao.contracts.protocol_v2.routing_runtime import BackendRoutingController, install_backend_routing_controller
+from yoao.contracts.protocol_v2.scope_retirement import SCOPE_RETIREMENT_PATH
 
 _TOKEN_FILE_ENV = "YOAO_PLUGIN_TOKEN_FILE"
 _HOST_ENV = "YOAO_PLUGIN_HOST"
@@ -338,23 +349,47 @@ def install_plugin_boundary(
     if controller.management_available:
         delegated_paths.update((ROUTE_CONTROL_PATH, ROUTE_STATUS_PATH, SCOPE_RETIREMENT_PATH))
 
-    @app.middleware("http")
-    async def admission(request: Request, call_next):
-        if token is not None and request.url.path not in delegated_paths:
-            try:
-                require_plugin_bearer(request, token)
-            except HTTPException as exc:
-                return JSONResponse(
-                    status_code=exc.status_code, content={"detail": exc.detail}
+    class _PluginAdmissionMiddleware:
+        def __init__(self, inner_app):
+            self.inner_app = inner_app
+
+        async def __call__(self, scope, receive, send):
+            if scope.get("type") != "http":
+                await self.inner_app(scope, receive, send)
+                return
+            path = str(scope.get("path") or "")
+            if token is not None and path not in delegated_paths:
+                req = Request(scope)
+                try:
+                    require_plugin_bearer(req, token)
+                except HTTPException as exc:
+                    resp = JSONResponse(
+                        status_code=exc.status_code, content={"detail": exc.detail}
+                    )
+                    await resp(scope, receive, send)
+                    return
+            boot_header_name = DIRECT_BOOT_ID_HEADER.lower().encode("ascii")
+            boots = [
+                value.decode("latin-1")
+                for name, value in scope.get("headers", ())
+                if name.lower() == boot_header_name
+            ]
+            if boots:
+                current = (
+                    lifecycle_getter()
+                    if registry_id is None and len(boots) == 1
+                    else None
                 )
-        boots = request.headers.getlist(DIRECT_BOOT_ID_HEADER)
-        if boots:
-            current = lifecycle_getter() if registry_id is None and len(boots) == 1 else None
-            if current is None or boots[0] != current.boot_id:
-                return JSONResponse(
-                    status_code=409, content={"detail": "Direct plugin boot mismatch"}
-                )
-        return await call_next(request)
+                if current is None or boots[0] != current.boot_id:
+                    resp = JSONResponse(
+                        status_code=409,
+                        content={"detail": "Direct plugin boot mismatch"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            await self.inner_app(scope, receive, send)
+
+    app.add_middleware(_PluginAdmissionMiddleware)
 
     return controller
 
@@ -411,3 +446,81 @@ def install_plugin_service(
                 )
 
     return True
+
+
+def register_plugin_rpc_handlers(
+    app: FastAPI,
+    handlers: Mapping[str, Callable[[dict[str, Any]], Any]],
+    *,
+    proposal_handlers: Mapping[str, Callable[[dict[str, Any]], Any]] | None = None,
+    allowed_methods: Sequence[str] | None = None,
+) -> None:
+    """Mount controlled POST /plugin-rpc/{method} read-only view and proposal handlers under plugin auth."""
+    validated_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    for name, fn in handlers.items():
+        clean_name = validate_plugin_ui_identifier(name, label="rpc handler name")
+        validated_handlers[clean_name] = fn
+    validated_proposal_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    for name, fn in (proposal_handlers or {}).items():
+        clean_name = validate_plugin_ui_identifier(name, label="proposal handler name")
+        if clean_name in validated_handlers:
+            raise ValueError(
+                f"RPC method {clean_name!r} cannot be registered as both a read-only view and a proposal handler"
+            )
+        validated_proposal_handlers[clean_name] = fn
+    allowed_list = (
+        list(allowed_methods)
+        if allowed_methods is not None
+        else list(validated_handlers.keys())
+    )
+
+    @app.post("/plugin-rpc/{method}")
+    async def plugin_rpc_dispatch(method: str, request: Request):
+        try:
+            clean_method = validate_plugin_ui_identifier(method, label="method")
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Unknown plugin RPC method") from exc
+        is_proposal = clean_method in validated_proposal_handlers
+        handler = (
+            validated_proposal_handlers.get(clean_method)
+            if is_proposal
+            else validated_handlers.get(clean_method)
+        )
+        if handler is None:
+            raise HTTPException(status_code=404, detail="Unknown plugin RPC method")
+        raw = await request.body()
+        if len(raw) > PLUGIN_UI_MAX_PAYLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Plugin RPC request exceeds 256 KiB")
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Plugin RPC body must be a JSON object")
+        t_handler = time.perf_counter()
+        if iscoroutinefunction(handler) or iscoroutinefunction(type(handler).__call__):
+            result = handler(payload)
+        else:
+            result = await run_blocking_until_complete(copy_context().run, handler, payload)
+        if isawaitable(result):
+            result = await result
+        if is_proposal:
+            try:
+                validated = validate_plugin_proposal_bundle(
+                    result,
+                    expected_request_id=str(payload.get("request_id") or ""),
+                    expected_source_revision=str(payload.get("source_revision") or ""),
+                ).model_dump(mode="json", exclude_none=True)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            try:
+                validated = validate_ui_view(result, allowed_methods=allowed_list)
+            except UiViewValidationError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        plugin_ms = (time.perf_counter() - t_handler) * 1000.0
+        return JSONResponse(
+            status_code=200,
+            content=validated,
+            headers={"X-YOAO-Plugin-Duration-Ms": f"{plugin_ms:.3f}"},
+        )

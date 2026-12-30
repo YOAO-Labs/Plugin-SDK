@@ -1,7 +1,7 @@
 """Validate plugin installation intent using the shared inference contract."""
 from pathlib import Path
 
-from yoao_inference_contract.plugin import PluginManifest, parse_inference_manifest
+from yoao.contracts.inference.plugin import PluginManifest, parse_inference_manifest
 
 
 def load_manifest(path: str | Path) -> PluginManifest:
