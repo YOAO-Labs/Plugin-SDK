@@ -8,7 +8,9 @@ import json
 import os
 import re
 import time
+from contextvars import copy_context
 from importlib.metadata import Distribution
+from inspect import isawaitable, iscoroutinefunction
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -18,6 +20,7 @@ from fastapi.responses import JSONResponse
 from yoao.contracts.lifecycle import validate_managed_lifecycle_evidence
 from yoao.contracts.plugin.ui import validate_plugin_proposal_bundle
 from yoao_plugin_sdk.auth import verify_bearer_token
+from yoao_plugin_sdk.inference.runtime.managed_pool import run_blocking_until_complete
 from yoao_plugin_sdk.ui_view import (
     PLUGIN_UI_MAX_PAYLOAD_BYTES,
     UiViewValidationError,
@@ -495,8 +498,11 @@ def register_plugin_rpc_handlers(
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Plugin RPC body must be a JSON object")
         t_handler = time.perf_counter()
-        result = handler(payload)
-        if hasattr(result, "__await__"):
+        if iscoroutinefunction(handler) or iscoroutinefunction(type(handler).__call__):
+            result = handler(payload)
+        else:
+            result = await run_blocking_until_complete(copy_context().run, handler, payload)
+        if isawaitable(result):
             result = await result
         if is_proposal:
             try:
