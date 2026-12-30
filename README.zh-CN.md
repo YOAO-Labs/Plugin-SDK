@@ -81,7 +81,9 @@ node packages/js/src/cli.mjs validate ./my-trainer-plugin/manifest.json
 
 ## 发布 SDK
 
-推送版本标签 `vX.Y.Z`（或在 **Actions → SDK release publish** 手动触发 `workflow_dispatch`）。默认不勾选 `publish_release` 时仅做干跑构建与校验（`yoao-plugin-sdk` sdist/wheel、`@yoao/plugin-sdk` tarball 与 `SHA256SUMS`）；推送正式标签或勾选 `publish_release=true` 后通过 PyPI / npm OIDC Trusted Publishing 自动发布，并同步创建带 `SHA256SUMS` 的 GitHub Release。
+[跨仓发布](https://yoao-labs.github.io/YOAO-Docs/dev/release#sdk-rollout)先合入已审批的提供方变更，再在 YOAO 的 `dev` 上运行 **SDK rollout**，填写登记编号 `root`，不传 PR 提交号。不要重复推标签。审阅本仓的 `scripts/protocol-requirements.lock` 更新；四仓默认分支均通过正式制品回归后，联测才会结束。
+
+独立验证可在 **Actions → SDK release publish** 选择 `target=dry-run`。`target=pypi-and-npm` 通过 OIDC 发布 Python 和 npm 包；勾选 `publish_github_release` 还会归档包和 `SHA256SUMS`。
 
 ## 许可证
 
