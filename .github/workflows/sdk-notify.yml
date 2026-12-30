@@ -1,0 +1,41 @@
+name: SDK notification
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, edited, closed, reopened, ready_for_review, converted_to_draft]
+  workflow_run:
+    workflows: [SDK verification, SDK review]
+    types: [in_progress, completed]
+
+permissions: {}
+
+jobs:
+  notify:
+    name: Wake SDK controller
+    if: >-
+      vars.SDK_GATE_ENABLED == 'true' && github.repository == 'YOAO-Labs/Plugin-SDK' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: sdk-notify
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: notify
+        with:
+          app-id: ${{ vars.SDK_NOTIFY_APP_ID }}
+          private-key: ${{ secrets.SDK_NOTIFY_PRIVATE_KEY }}
+          owner: YOAO-Labs
+          repositories: YOAO
+          permission-actions: write
+      - name: Request reconciliation without passing code or check results
+        env:
+          GH_TOKEN: ${{ steps.notify.outputs.token }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          gh workflow run sdk-gate.yml -R YOAO-Labs/YOAO --ref dev -f source=Plugin-SDK -f revision="$REVISION"
