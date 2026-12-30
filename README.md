@@ -81,7 +81,9 @@ For exports and CLI usage, see [`packages/js/README.md`](packages/js/README.md).
 
 ## Publishing SDK releases
 
-Push a version tag `vX.Y.Z` (or run **Actions → SDK release publish** via `workflow_dispatch`). Leaving `publish_release` unchecked performs a dry-run build and verification of `yoao-plugin-sdk` (sdist + wheel), `@yoao/plugin-sdk` (tarball), and `SHA256SUMS`. Pushing a `vX.Y.Z` tag or setting `publish_release=true` publishes `yoao-plugin-sdk` to PyPI and `@yoao/plugin-sdk` to npm via OIDC Trusted Publishing and creates the GitHub Release archive with `SHA256SUMS`.
+For a [coordinated release](https://yoao-labs.github.io/YOAO-Docs/dev/release#sdk-rollout), merge the approved provider changes first. Start **SDK rollout** on YOAO's `dev` with the registered `root`, not a PR SHA. Do not push a second tag. Review the resulting `scripts/protocol-requirements.lock` update in this repository. The group stays open until the official SDKs pass regression on all four default branches.
+
+For standalone verification use **Actions → SDK release publish** with `target=dry-run`. `target=pypi-and-npm` publishes the Python and npm packages via OIDC; `publish_github_release` also archives the packages and `SHA256SUMS` on GitHub.
 
 ## License
 
