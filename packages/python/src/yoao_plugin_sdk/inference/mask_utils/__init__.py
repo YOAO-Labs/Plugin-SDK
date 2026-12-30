@@ -1,5 +1,6 @@
 """mask_utils — 共享 mask → polygon 工具。"""
 
+from yoao_plugin_sdk._version import __version__ as __version__
 from yoao_plugin_sdk.inference.mask_utils.polygon import (
     MultiPolygonRing,
     mask_to_multi_polygon,
@@ -31,4 +32,3 @@ __all__ = [
     "scribbles_to_point_prompts",
     "validate_coco_rle",
 ]
-__version__ = "0.2.1"

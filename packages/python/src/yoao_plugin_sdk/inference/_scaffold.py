@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from yoao_plugin_sdk._version import __version__
+
 
 def init_project(
     directory: Path,
@@ -23,8 +25,8 @@ name = "my-color-region-plugin"
 version = {json.dumps(version)}
 requires-python = ">=3.10"
 dependencies = [
-    "yoao-plugin-sdk[inference]==0.2.1",
-    "yoao-sdk[protocol]>=0.21.0,<0.22",
+    "yoao-plugin-sdk[inference]=={__version__}",
+    "yoao-sdk[protocol]>=0.22.0,<0.23",
 ]
 
 [project.scripts]
