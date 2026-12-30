@@ -71,7 +71,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: YOAO-Labs/YOAO
-          ref: c14eb00100b3401e45916446efece3a170852331
+          ref: 65c8778614b8760baa20d4543b48806b94cbd27c
           path: platform-sdk
           sparse-checkout: packages/python-sdk
           persist-credentials: false
