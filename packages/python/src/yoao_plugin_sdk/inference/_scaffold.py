@@ -26,7 +26,7 @@ version = {json.dumps(version)}
 requires-python = ">=3.10"
 dependencies = [
     "yoao-plugin-sdk[inference]=={__version__}",
-    "yoao-sdk[protocol]>=0.22.0,<0.23",
+    "yoao-sdk[protocol]>=0.22.0,<0.24",
 ]
 
 [project.scripts]
