@@ -62,6 +62,11 @@ def test_detection_protocol_and_cleanup():
         client.headers["Authorization"] = "Bearer " + TOKEN
         setup = client.get("/setup").json()
         assert setup["models"][0]["supported_inputs"] == ["full_image", "crop"]
+        model = setup["models"][0]
+        assert model["params"]["properties"]["conf"]["x-platform-role"] == "confidence"
+        assert model["params"]["properties"]["iou"]["x-ui-widget"] == "slider"
+        assert model["params"]["properties"]["max_det"]["maximum"] == 1000
+        assert model["default_variants"]["size"] == model["supported_variants"][1]["variants"][0]["value"]
         response = client.post(
             "/predict",
             json={

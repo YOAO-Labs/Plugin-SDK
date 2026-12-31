@@ -86,6 +86,7 @@ from yoao_plugin_sdk.inference.runtime.tracker_sessions import (
     TrackerSessionManager,
 )
 from yoao_plugin_sdk.inference.runtime.versions import versions_payload
+from yoao_plugin_sdk.inference.tracker_ui import TrackerUi, validate_tracker_ui
 from yoao_plugin_sdk.inference.ui_modes import (
     MAX_INFERENCE_UI_MODES,
     MAX_UI_MODE_DEFAULT_PARAMS,
@@ -184,6 +185,8 @@ __all__ = [
     "reset_device_state",
     "run_blocking_until_complete",
     "validate_single_gpu_device_set",
+    "TrackerUi",
+    "validate_tracker_ui",
     "validate_ui_modes_list",
     "versions_payload",
 ]

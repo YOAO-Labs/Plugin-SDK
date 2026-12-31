@@ -17,6 +17,7 @@
   },
   "files": [
     "src",
+    "examples",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
@@ -29,12 +30,20 @@
     ".": {
       "types": "./src/index.d.ts",
       "import": "./src/index.mjs"
+    },
+    "./sandbox": {
+      "types": "./src/sandbox-bridge.d.ts",
+      "import": "./src/sandbox-bridge.mjs"
     }
   },
   "bin": {
     "yoao-plugin-js": "src/cli.mjs"
   },
   "scripts": {
-    "test": "node --test test/sdk.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:example": "node examples/build-sandbox.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12"
   }
 }

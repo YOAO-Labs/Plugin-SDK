@@ -46,6 +46,7 @@ const PROTOCOLS_BY_POINT = Object.freeze({
   format_adapter: Object.freeze([FORMAT_ADAPTER_PROTOCOL_VERSION]),
   trainer: Object.freeze(["yoao-trainer/v1"]),
   theme: Object.freeze(["yoao-theme/v1"]),
+  workbench: Object.freeze(["yoao-workbench/v1"]),
 });
 
 const CAPABILITIES_BY_POINT = Object.freeze({
@@ -53,6 +54,7 @@ const CAPABILITIES_BY_POINT = Object.freeze({
   format_adapter: new Set(["import", "export"]),
   trainer: new Set(["train", "evaluate", "preview", "export_weights"]),
   theme: new Set(["light", "dark", "theme.light", "theme.dark", "wcag-aa"]),
+  workbench: new Set(["workbench_panel"]),
 });
 
 const TOP_LEVEL_MANIFEST_KEYS = new Set([
@@ -1077,8 +1079,12 @@ function validateInferenceExtension(ext, manifest, seenCaps) {
       throw new Error("container CUDA inference manifest requires extension.compute.gpu_memory_mb > 0");
     }
   } else if (executionMode === "uv_venv") {
-    validateEntrypoint(manifest.entrypoint, "uv_venv inference");
-    if (typeof ext.lockfile_sha256 !== "string") {
+    // Source packages carry per-target entrypoints. Deployment pins their actual uv.lock.
+    const sourceTarget = ext.runtime_targets?.some((target) => target.execution_mode === "uv_venv");
+    if (!sourceTarget || manifest.entrypoint != null) {
+      validateEntrypoint(manifest.entrypoint, "uv_venv inference");
+    }
+    if (!sourceTarget && typeof ext.lockfile_sha256 !== "string") {
       throw new Error("uv_venv inference manifest requires extension.lockfile_sha256");
     }
     if (ext.compute.device === "cuda" && gpuMemoryMb <= 0) {
@@ -1375,16 +1381,43 @@ export function validateManifest(manifest) {
     }
   }
   if (manifest.ui !== undefined && manifest.ui !== null) {
-    if (point !== "inference") {
-      throw new Error(`ui declaration is only supported for extension_point='inference', not '${point}'`);
+    if (point !== "inference" && point !== "workbench") {
+      throw new Error(
+        `ui declaration is only supported for extension_point='inference' or 'workbench', not '${point}'`,
+      );
     }
-    if (manifest.extension?.execution_mode === "direct") {
+    if (point === "inference" && manifest.extension?.execution_mode === "direct") {
       throw new Error("direct inference manifest must not declare ui panels or RPC methods");
     }
     validatePluginUiManifest(manifest.ui, "ui");
+    if (point === "inference") {
+      for (const panel of manifest.ui.panels) {
+        if (panel.renderer === "webview" && panel.sandbox?.data_source !== "backend_rpc") {
+          throw new Error(`inference webview panel '${panel.id}' must use sandbox.data_source='backend_rpc'`);
+        }
+      }
+    }
   }
   if (point === "inference") {
     validateInferenceExtension(manifest.extension, manifest, seenCaps);
+  } else if (point === "workbench") {
+    if (!manifest.ui) {
+      throw new Error("workbench manifest requires a ui declaration");
+    }
+    if (manifest.artifact !== undefined && manifest.artifact !== null) {
+      throw new Error("workbench manifest must not carry an OCI artifact");
+    }
+    if (manifest.entrypoint !== undefined && manifest.entrypoint !== null) {
+      throw new Error("workbench manifest must not carry an entrypoint");
+    }
+    if (manifest.resource !== undefined && manifest.resource !== null) {
+      throw new Error("workbench manifest must not carry resource limits");
+    }
+    for (const panel of manifest.ui.panels) {
+      if (panel.renderer !== "webview" || panel.sandbox?.data_source !== "task_summary") {
+        throw new Error(`workbench panel '${panel.id}' must be a task_summary webview panel`);
+      }
+    }
   } else if (point === "format_adapter") {
     validateEntrypoint(manifest.entrypoint, point);
     if (manifest.artifact !== undefined && manifest.artifact !== null) {

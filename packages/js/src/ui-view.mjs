@@ -1,7 +1,9 @@
+import { validateSandboxSpec } from "./sandbox-bridge.mjs";
+
 export const PLUGIN_UI_VIEW_PROTOCOL = "yoao-ui-view/v1";
 export const PLUGIN_UI_PROPOSAL_PROTOCOL = "yoao-ui-proposal/v1";
 export const PLUGIN_UI_SLOTS = Object.freeze(["workbench.inspector"]);
-export const PLUGIN_UI_RENDERERS = Object.freeze(["declarative"]);
+export const PLUGIN_UI_RENDERERS = Object.freeze(["declarative", "webview"]);
 export const PLUGIN_UI_CONTEXTS = Object.freeze([
   "annotate:image",
   "annotate:video",
@@ -360,6 +362,7 @@ const UI_PANEL_KEYS = new Set([
   "methods",
   "proposal_methods",
   "initial_method",
+  "sandbox",
 ]);
 const UI_RPC_METHOD_KEYS = new Set([
   "name",
@@ -380,19 +383,16 @@ export function validatePluginUiManifest(ui, path = "ui") {
   if (!Array.isArray(ui.panels) || ui.panels.length < 1 || ui.panels.length > PLUGIN_UI_MAX_PANELS) {
     throw new UiViewValidationError(`${path}.panels`, `must contain 1..${PLUGIN_UI_MAX_PANELS} panels`);
   }
-  if (
-    !Array.isArray(ui.rpc_methods) ||
-    ui.rpc_methods.length < 1 ||
-    ui.rpc_methods.length > PLUGIN_UI_MAX_RPC_METHODS
-  ) {
+  const rawRpcMethods = ui.rpc_methods === undefined ? [] : ui.rpc_methods;
+  if (!Array.isArray(rawRpcMethods) || rawRpcMethods.length > PLUGIN_UI_MAX_RPC_METHODS) {
     throw new UiViewValidationError(
       `${path}.rpc_methods`,
-      `must contain 1..${PLUGIN_UI_MAX_RPC_METHODS} methods`,
+      `must contain 0..${PLUGIN_UI_MAX_RPC_METHODS} methods`,
     );
   }
   const methodMap = new Map();
-  for (let i = 0; i < ui.rpc_methods.length; i += 1) {
-    const m = ui.rpc_methods[i];
+  for (let i = 0; i < rawRpcMethods.length; i += 1) {
+    const m = rawRpcMethods[i];
     const mPath = `${path}.rpc_methods[${i}]`;
     if (!isPlainObject(m)) {
       throw new UiViewValidationError(mPath, "must be an object");
@@ -466,11 +466,7 @@ export function validatePluginUiManifest(ui, path = "ui") {
     }
     const renderer = p.renderer === undefined ? "declarative" : p.renderer;
     if (!RENDERER_SET.has(renderer)) {
-      throw new UiViewValidationError(`${pPath}.renderer`, "must be 'declarative'");
-    }
-    const viewProtocol = p.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : p.view_protocol;
-    if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
-      throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+      throw new UiViewValidationError(`${pPath}.renderer`, "must be 'declarative' or 'webview'");
     }
     if (!Array.isArray(p.contexts) || p.contexts.length < 1 || p.contexts.length > 4) {
       throw new UiViewValidationError(`${pPath}.contexts`, "must be a non-empty array");
@@ -486,6 +482,52 @@ export function validatePluginUiManifest(ui, path = "ui") {
       }
       seenContexts.add(ctx);
     }
+
+    if (renderer === "webview") {
+      if (p.sandbox === undefined || p.sandbox === null) {
+        throw new UiViewValidationError(`${pPath}.sandbox`, "is required when renderer='webview'");
+      }
+      let validatedSandbox;
+      try {
+        validatedSandbox = validateSandboxSpec(p.sandbox, `${pPath}.sandbox`);
+      } catch (err) {
+        throw new UiViewValidationError(`${pPath}.sandbox`, err.message);
+      }
+      if (Array.isArray(p.proposal_methods) && p.proposal_methods.length > 0) {
+        throw new UiViewValidationError(
+          `${pPath}.proposal_methods`,
+          "webview panels are read-only and must not declare proposal_methods",
+        );
+      }
+      if (validatedSandbox.data_source === "task_summary") {
+        if ((p.methods && p.methods.length > 0) || (p.initial_method !== undefined && p.initial_method !== null)) {
+          throw new UiViewValidationError(
+            pPath,
+            "task_summary webview panels must not declare methods or initial_method",
+          );
+        }
+        if (p.view_protocol !== undefined && p.view_protocol !== null) {
+          throw new UiViewValidationError(
+            `${pPath}.view_protocol`,
+            "task_summary webview panels must not declare view_protocol",
+          );
+        }
+        continue;
+      }
+      const viewProtocol = p.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : p.view_protocol;
+      if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
+        throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+      }
+    } else {
+      if (p.sandbox !== undefined && p.sandbox !== null) {
+        throw new UiViewValidationError(`${pPath}.sandbox`, "is only allowed when renderer='webview'");
+      }
+      const viewProtocol = p.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : p.view_protocol;
+      if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
+        throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+      }
+    }
+
     if (
       !Array.isArray(p.methods) ||
       p.methods.length < 1 ||
@@ -556,6 +598,15 @@ export function validatePluginUiManifest(ui, path = "ui") {
         `initial_method ${initialMethod} must be listed in methods`,
       );
     }
+  }
+  const hasBackendPanel = ui.panels.some(
+    (p) => (p.renderer ?? "declarative") === "declarative" || p.sandbox?.data_source === "backend_rpc",
+  );
+  if (hasBackendPanel && rawRpcMethods.length === 0) {
+    throw new UiViewValidationError(`${path}.rpc_methods`, "must declare at least one method for backend panels");
+  }
+  if (!hasBackendPanel && rawRpcMethods.length > 0) {
+    throw new UiViewValidationError(`${path}.rpc_methods`, "pure-frontend task_summary panels must not declare rpc_methods");
   }
   return ui;
 }

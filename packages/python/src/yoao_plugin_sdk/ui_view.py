@@ -24,7 +24,7 @@ from pydantic import (
 PLUGIN_UI_VIEW_PROTOCOL = "yoao-ui-view/v1"
 PLUGIN_UI_PROPOSAL_PROTOCOL = "yoao-ui-proposal/v1"
 PLUGIN_UI_SLOTS: tuple[str, ...] = ("workbench.inspector",)
-PLUGIN_UI_RENDERERS: tuple[str, ...] = ("declarative",)
+PLUGIN_UI_RENDERERS: tuple[str, ...] = ("declarative", "webview")
 PLUGIN_UI_CONTEXTS: tuple[str, ...] = (
     "annotate:image",
     "annotate:video",
@@ -70,7 +70,7 @@ PLUGIN_UI_IDENTIFIER_PATTERN = r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$"
 _IDENTIFIER_RE = re.compile(PLUGIN_UI_IDENTIFIER_PATTERN)
 
 PluginUiSlot = Literal["workbench.inspector"]
-PluginUiRenderer = Literal["declarative"]
+PluginUiRenderer = Literal["declarative", "webview"]
 PluginUiViewProtocol = Literal["yoao-ui-view/v1"]
 PluginUiContext = Literal[
     "annotate:image",
@@ -446,6 +446,7 @@ class PluginUiPanelV1(BaseModel):
     description: StrictStr | None = None
     slot: PluginUiSlot = "workbench.inspector"
     renderer: PluginUiRenderer = "declarative"
+    sandbox: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     view_protocol: PluginUiViewProtocol = PLUGIN_UI_VIEW_PROTOCOL
     contexts: list[PluginUiContext] = Field(min_length=1, max_length=4)
     methods: list[StrictStr] = Field(min_length=1, max_length=PLUGIN_UI_MAX_RPC_METHODS)
@@ -513,6 +514,17 @@ class PluginUiPanelV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_initial_membership(self) -> PluginUiPanelV1:
+        if self.renderer == "webview":
+            if not self.sandbox or self.sandbox.get("data_source") != "backend_rpc" or self.proposal_methods:
+                raise ValueError("inference webviews require a read-only backend_rpc sandbox")
+            # Keep the base SDK independent of the optional inference protocol package.
+            try:
+                from yoao.contracts.plugin.ui import PluginUiSandboxSpecV1
+            except ImportError as exc:
+                raise ValueError("webview requires yoao-sdk[protocol] with sandbox support") from exc
+            PluginUiSandboxSpecV1.model_validate(self.sandbox)
+        elif self.sandbox is not None:
+            raise ValueError("declarative panels cannot declare a sandbox")
         if self.initial_method not in self.methods:
             raise ValueError(
                 f"panels[].initial_method {self.initial_method!r} must be listed in panels[].methods"

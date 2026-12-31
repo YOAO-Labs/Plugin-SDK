@@ -954,6 +954,17 @@ test("runtime targets inherit capabilities across devices but compatibility only
   check({ ...cuda, managed_model_compatibility: [{ ...entry, runtime_device: "cuda" }] });
 });
 
+test("UV sources use a validated per-target entrypoint before the deployer pins uv.lock", () => {
+  const source = withRuntimeTarget(uvInferenceManifest());
+  delete source.entrypoint;
+  delete source.extension.lockfile;
+  delete source.extension.lockfile_sha256;
+  assert.equal(validateManifest(source).extension.runtime_targets[0].entrypoint[0], "python");
+  const target = source.extension.runtime_targets[0];
+  assert.throws(() => validateManifest(withRuntimeTarget(source, { ...target, entrypoint: [] })), /entrypoint/);
+  assert.throws(() => validateManifest(withRuntimeTarget(source, { ...target, execution_mode: "container" })), /entrypoint/);
+});
+
 test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () => {
   assert.ok(INFERENCE_EXECUTION_MODES.includes("uv_venv"));
 

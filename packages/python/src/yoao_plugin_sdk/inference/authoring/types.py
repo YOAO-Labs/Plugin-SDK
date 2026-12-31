@@ -92,6 +92,7 @@ class DetectionConfig:
     evictable_verified: bool = False
     allow_legacy_workloads: bool = False
     pool_capacity: int = 1
+    display_name: str = "Detection"
 
     def __post_init__(self) -> None:
         if self.device != "cpu" and not (
@@ -113,6 +114,8 @@ class DetectionConfig:
             raise ValueError(
                 "catalog entries must map nonempty names to configurations"
             )
+        if not isinstance(self.display_name, str) or not self.display_name.strip():
+            raise ValueError("display_name must be nonempty")
         if not isinstance(self.series, str) or not self.series:
             raise ValueError("series must be nonempty")
         for entry in self.managed_model_compatibility:
