@@ -1,0 +1,11 @@
+default_install_hook_types: [pre-push]
+repos:
+  - repo: local
+    hooks:
+      - id: sdk-version
+        name: Check published Plugin-SDK version
+        entry: python3 scripts/check-sdk-version.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push]
