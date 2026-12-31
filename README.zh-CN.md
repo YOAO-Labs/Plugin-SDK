@@ -81,6 +81,8 @@ node packages/js/src/cli.mjs validate ./my-trainer-plugin/manifest.json
 
 ## 发布 SDK
 
+首次运行 `pre-commit install` 启用推送前检查，CI 也会检查 PR 合并结果。已有 `v<版本>` 标签时，修改 `packages/python` 或 npm 分发内容，须将 `packages/python/src/yoao_plugin_sdk/_version.py` 和 `packages/js/package.json` 同步改为未发布版本。并行分支可共用同一未发布版本。只改仓库文档、协议锁或未打包的 JS 测试无需升版。
+
 [跨仓发布](https://yoao-labs.github.io/YOAO-Docs/dev/release#sdk-rollout)先合入已审批的提供方变更，再在 YOAO 的 `dev` 上运行 **SDK rollout**，填写登记编号 `root`，不传 PR 提交号。不要重复推标签。审阅本仓的 `scripts/protocol-requirements.lock` 更新；四仓默认分支均通过正式制品回归后，联测才会结束。
 
 独立验证可在 **Actions → SDK release publish** 选择 `target=dry-run`。`target=pypi-and-npm` 通过 OIDC 发布 Python 和 npm 包；勾选 `publish_github_release` 还会归档包和 `SHA256SUMS`。
