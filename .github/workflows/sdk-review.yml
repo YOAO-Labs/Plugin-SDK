@@ -24,4 +24,5 @@ jobs:
           REVISION: ${{ github.event.pull_request.head.sha }}
           ACTION: ${{ github.event.action }}
         run: |
-          printf '[PR #%s](%s/%s/pull/%s) · %s · %s\n' "$NUMBER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$NUMBER" "$REVISION" "$ACTION" >> "$GITHUB_STEP_SUMMARY"
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          printf '[PR #%s](%s/pull/%s) · [%s](%s/commit/%s) · %s\n' "$NUMBER" "$base" "$NUMBER" "$REVISION" "$base" "$REVISION" "$ACTION" >> "$GITHUB_STEP_SUMMARY"
