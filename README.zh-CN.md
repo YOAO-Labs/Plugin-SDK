@@ -1,6 +1,18 @@
-# YOAO Plugin SDK
+# YOAO Plugin SDK（已归档）
 
 [English](README.md) | 简体中文
+
+> [!IMPORTANT]
+> **本仓库源码已回迁至主仓 [`YOAO-Labs/YOAO`](https://github.com/YOAO-Labs/YOAO)，原仓库只读归档。**
+>
+> - Python SDK（`yoao-plugin-sdk`）：[`YOAO-Labs/YOAO/packages/plugin-sdk-python`](https://github.com/YOAO-Labs/YOAO/tree/dev/packages/plugin-sdk-python)
+> - JavaScript / TypeScript SDK（`@yoao/plugin-sdk`）：[`YOAO-Labs/YOAO/packages/plugin-sdk-js`](https://github.com/YOAO-Labs/YOAO/tree/dev/packages/plugin-sdk-js)
+> - 问题反馈与 PR：[`YOAO-Labs/YOAO/issues`](https://github.com/YOAO-Labs/YOAO/issues)
+> - 后续版本发布（`plugin-sdk-v<X.Y.Z>`）：[`YOAO-Labs/YOAO/releases`](https://github.com/YOAO-Labs/YOAO/releases)
+>
+> 安装方式（`pip install yoao-plugin-sdk`、`npm install @yoao/plugin-sdk`）、分发包名、导入路径以及 CLI（`yoao-plugin`、`yoao-plugin-js`）均保持不变。历史标签与 Release（`v0.1.0` 至 `v0.4.0`，含 `SHA256SUMS` 与发布制品）继续在 [`YOAO-Labs/Plugin-SDK/releases`](https://github.com/YOAO-Labs/Plugin-SDK/releases) 只读保留。
+
+---
 
 面向独立 YOAO（**You Only Annotate Once**）插件开发者的多语言插件 SDK、CLI 与共享运行时仓库。
 

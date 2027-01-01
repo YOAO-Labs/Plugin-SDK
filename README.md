@@ -1,6 +1,18 @@
-# YOAO Plugin SDK
+# YOAO Plugin SDK (Archived)
 
 English | [简体中文](README.zh-CN.md)
+
+> [!IMPORTANT]
+> **This repository has moved into the main [`YOAO-Labs/YOAO`](https://github.com/YOAO-Labs/YOAO) monorepo and is archived read-only.**
+>
+> - Python SDK (`yoao-plugin-sdk`): [`YOAO-Labs/YOAO/packages/plugin-sdk-python`](https://github.com/YOAO-Labs/YOAO/tree/dev/packages/plugin-sdk-python)
+> - JavaScript / TypeScript SDK (`@yoao/plugin-sdk`): [`YOAO-Labs/YOAO/packages/plugin-sdk-js`](https://github.com/YOAO-Labs/YOAO/tree/dev/packages/plugin-sdk-js)
+> - Issues and pull requests: [`YOAO-Labs/YOAO/issues`](https://github.com/YOAO-Labs/YOAO/issues)
+> - New releases (`plugin-sdk-v<X.Y.Z>`): [`YOAO-Labs/YOAO/releases`](https://github.com/YOAO-Labs/YOAO/releases)
+>
+> Package names (`yoao-plugin-sdk` on PyPI, `@yoao/plugin-sdk` on npm), install commands (`pip install yoao-plugin-sdk`, `npm install @yoao/plugin-sdk`), Python/JS module imports, and CLIs (`yoao-plugin`, `yoao-plugin-js`) are unchanged. Historical tags and Releases (`v0.1.0` through `v0.4.0`, including `SHA256SUMS` and release assets) remain accessible read-only at [`YOAO-Labs/Plugin-SDK/releases`](https://github.com/YOAO-Labs/Plugin-SDK/releases).
+
+---
 
 Plugin SDKs, CLIs, and shared runtime libraries for authors of independent YOAO (**You Only Annotate Once**) plugins.
 
