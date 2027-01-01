@@ -1306,6 +1306,28 @@ function validateFormatAdapterExtension(ext, manifest, seenCaps) {
   }
 }
 
+const CONTAINER_BINDING_KEYS = new Set(["execution_mode", "image_digest"]);
+const UV_BINDING_KEYS = new Set(["execution_mode", "source_tree_sha256", "lockfile_sha256"]);
+
+export function validateBackendArtifact(artifact) {
+  assertPlainObject(artifact, "backend_artifact");
+  if (artifact.execution_mode === "container") {
+    assertAllowedKeys(artifact, CONTAINER_BINDING_KEYS, "backend_artifact");
+    if (typeof artifact.image_digest !== "string" || !OCI_DIGEST_RE.test(artifact.image_digest)) {
+      throw new Error("backend_artifact.image_digest must be a digest-pinned OCI reference");
+    }
+  } else if (artifact.execution_mode === "uv_venv") {
+    assertAllowedKeys(artifact, UV_BINDING_KEYS, "backend_artifact");
+    for (const key of ["source_tree_sha256", "lockfile_sha256"]) {
+      if (typeof artifact[key] !== "string" || !SHA256_HEX_RE.test(artifact[key])) {
+        throw new Error(`backend_artifact.${key} must be a 64-char lowercase hex sha256`);
+      }
+    }
+  } else {
+    throw new Error("backend_artifact.execution_mode must be 'container' or 'uv_venv'");
+  }
+}
+
 export function validateManifest(manifest) {
   assertPlainObject(manifest, "manifest");
   for (const key of Object.keys(manifest)) {

@@ -1,9 +1,5 @@
-import {
-  PLUGIN_UI_MAX_PAYLOAD_BYTES,
-  PLUGIN_UI_PROPOSAL_PROTOCOL,
-  UiViewValidationError,
-  validatePluginUiIdentifier,
-} from "./ui-view.mjs";
+import { PLUGIN_UI_MAX_PAYLOAD_BYTES, PLUGIN_UI_PROPOSAL_PROTOCOL } from "./ui-view.mjs";
+import { UiViewValidationError, validatePluginUiIdentifier } from "./ui-validation.mjs";
 
 export const PLUGIN_UI_PROPOSAL_MAX_CANDIDATES = 500;
 export const PLUGIN_UI_PROPOSAL_MAX_POLYGON_POINTS = 512;

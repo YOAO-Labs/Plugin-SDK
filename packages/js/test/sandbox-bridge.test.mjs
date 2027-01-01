@@ -11,6 +11,7 @@ import {
   PLUGIN_UI_SANDBOX_UI_PROTOCOL,
   createSandboxPanel,
   isBridgeVersionCompatible,
+  validateSandboxSpec,
   validateSandboxUiTree,
 } from "@yoao/plugin-sdk/sandbox";
 import { signPluginManifest, validateManifest, verifyPluginSignature } from "@yoao/plugin-sdk";
@@ -173,21 +174,7 @@ test("signed example ZIP runs as a classic worker, updates locally and returns o
   assert.equal(sandbox.size_bytes, worker.length);
   assert.equal(signature.public_key_b64u, publicKey.export({ format: "jwk" }).x);
   assert.equal(verifyPluginSignature(manifest, signature), true);
-  let receive;
-  const replies = [];
-  runInNewContext(worker.toString(), {
-    TextEncoder,
-    addEventListener(type, listener) {
-      if (type === "message") receive = listener;
-    },
-    postMessage(message) { replies.push(structuredClone(message)); },
-  });
-  const send = (type, requestId, payload) => {
-    receive({ data: { type, requestId, payload } });
-    const reply = replies.shift();
-    assert.equal(reply.requestId, requestId);
-    return reply;
-  };
+  const send = loadClassicWorker(worker);
   assert.equal(send("host:init").payload.request_ids, true);
   const items = [
     { label: "Car", action_ref: "one" },
@@ -205,4 +192,136 @@ test("signed example ZIP runs as a classic worker, updates locally and returns o
   const reset = send("host:ui_event", 5, { event_id: "reset" });
   assert.equal(reset.payload.root.children.find((node) => node.type === "list").items.length, 2);
   assert.equal(send("host:ping", 6).type, "worker:pong");
+});
+
+function loadClassicWorker(worker) {
+  let receive;
+  const replies = [];
+  runInNewContext(worker.toString(), {
+    TextEncoder,
+    addEventListener(type, listener) {
+      if (type === "message") receive = listener;
+    },
+    postMessage(message) { replies.push(structuredClone(message)); },
+  });
+  return (type, requestId, payload) => {
+    receive({ data: { type, requestId, payload } });
+    const reply = replies.shift();
+    assert.notEqual(reply.type, "worker:error", reply.payload?.message);
+    assert.equal(reply.requestId, requestId);
+    return reply;
+  };
+}
+
+test("typed image analysis worker distinguishes idle, mixed RPC results and explicit clearing", () => {
+  const worker = execFileSync(process.env.ESBUILD_BINARY_PATH || "esbuild", [
+    fileURLToPath(new URL("./image-analysis.worker.ts", import.meta.url)),
+    "--bundle", "--platform=browser", "--format=iife", "--target=es2020",
+  ]);
+  const send = loadClassicWorker(worker);
+  const ready = send("host:init", undefined, { bridge_version: "1.1" });
+  assert.equal(ready.payload.bridge_version, "1.1");
+  const analysis = {
+    protocol: "yoao-image-analysis/v1",
+    output_types: ["heatmap_2d"],
+    models: [{ model_id: "classifier-r50" }],
+    status: "idle",
+    error: null,
+    active_result: null,
+    display: null,
+  };
+  const idle = send("host:context", 1, { data_source: "image_analysis", image_analysis: analysis });
+  assert.equal(idle.payload.host_actions[0].kind, "analyze_image");
+  assert.equal(idle.payload.host_actions[0].model_id, "classifier-r50");
+  assert.equal(Object.hasOwn(idle.payload, "heatmap_display"), false);
+
+  const mixed = {
+    data_source: "backend_rpc",
+    view: { protocol: "yoao-ui-view-summary/v1", title: "Inspector", action_refs: [], tables: [] },
+    image_analysis: { ...analysis, status: "running" },
+  };
+  const running = send("host:context", 2, mixed);
+  assert.equal(running.payload.root.text, "Inspector: running");
+  assert.equal(running.payload.host_actions[0].disabled, true);
+
+  mixed.image_analysis.status = "ready";
+  mixed.image_analysis.active_result = {
+    result_ref: "hm_123", model_id: "classifier-r50", target: { target_class: "cat" },
+    summary: null, stats: { min: 0, max: 1, mean: 0.5, nonzero_fraction: 0.5 },
+  };
+  const result = send("host:context", 3, mixed);
+  assert.deepEqual(result.payload.heatmap_display, {
+    result_ref: "hm_123", visible: true, colormap: "turbo", opacity: 0.3,
+  });
+  const cleared = send("host:ui_event", 4, { event_id: result.payload.root.event_id });
+  assert.equal(cleared.payload.heatmap_display, null);
+});
+
+test("image analysis actions and heatmap directives reject malformed fields rather than dropping them", () => {
+  const tree = { protocol: PLUGIN_UI_SANDBOX_UI_PROTOCOL, root: { type: "text", text: "Run" } };
+  const action = { id: "run", label: "Run", kind: "analyze_image", model_id: "m" };
+  const validate = (fields) => validateSandboxUiTree({ ...tree, host_actions: [{ ...action, ...fields }] });
+  assert.throws(() => validate({ action_ref: "opaque" }), /action_ref/);
+  assert.throws(() => validate({ params: [] }), /params/);
+  assert.throws(() => validate({ params: { weights: [1, Infinity] } }), /params.weights/);
+  assert.throws(() => validate({ target: null }), /target/);
+  assert.throws(() => validate({ target: { "bad key": "cat" } }), /target key/);
+  assert.throws(() => validate({ target: { class: 1 } }), /target.class/);
+  const target = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`key${i}`, "x"]));
+  assert.throws(() => validate({ target }), /target/);
+  const display = { result_ref: "hm_123", visible: true };
+  for (const fields of [{ opacity: null }, { colormap: null }, { url: "https://example.org" }]) {
+    assert.throws(() => validateSandboxUiTree({ ...tree, heatmap_display: { ...display, ...fields } }), /heatmap_display/);
+  }
+});
+
+test("A7 sandbox bridge accepts analyze_image, range slider, and heatmap_display while blocking task_summary image access", () => {
+  const tree = validateSandboxUiTree({
+    protocol: PLUGIN_UI_SANDBOX_UI_PROTOCOL,
+    root: {
+      type: "input",
+      input_type: "range",
+      label: "Opacity",
+      value: "0.5",
+      min: 0,
+      max: 1,
+      step: 0.05,
+      event_id: "opacity",
+    },
+    host_actions: [
+      {
+        id: "run",
+        label: "Generate Heatmap",
+        kind: "analyze_image",
+        model_id: "classifier-r50",
+        target: { target_class: "cat" },
+        params: {},
+        style: "primary",
+      },
+    ],
+    heatmap_display: {
+      result_ref: "hm_123",
+      visible: true,
+      colormap: "inferno",
+      opacity: 0.5,
+    },
+  });
+  assert.equal(tree.host_actions[0].kind, "analyze_image");
+  assert.equal(tree.heatmap_display.colormap, "inferno");
+
+  assert.throws(
+    () =>
+      validateSandboxSpec({
+        entry: "panel.worker.js",
+        sha256: "a".repeat(64),
+        size_bytes: 128,
+        targets: ["web"],
+        bridge_version: "1.1",
+        required_capabilities: ["summary.read", "image.analyze_read_only"],
+        data_source: "task_summary",
+        summary_fields: { fields: ["label"] },
+        allowed_actions: ["analyze_image"],
+      }),
+    /task_summary panels cannot use/,
+  );
 });

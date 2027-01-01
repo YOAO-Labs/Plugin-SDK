@@ -1,6 +1,23 @@
-export const PLUGIN_UI_SANDBOX_BRIDGE_VERSION = "1.0";
+import {
+  PLUGIN_UI_HEATMAP_COLORMAPS,
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTION_GROUPS,
+} from "./image-analysis.mjs";
+import {
+  assertAllowedKeys,
+  hasControlChars,
+  isPlainObject,
+  validateCanonicalText as validateText,
+  validatePluginUiIdentifier,
+} from "./ui-validation.mjs";
+
+export {
+  PLUGIN_UI_HEATMAP_COLORMAPS,
+  PLUGIN_UI_IMAGE_ANALYSIS_OUTPUT_TYPES,
+  PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL,
+} from "./image-analysis.mjs";
+export const PLUGIN_UI_SANDBOX_BRIDGE_VERSION = "1.1";
 export const PLUGIN_UI_SANDBOX_BRIDGE_MAJOR = 1;
-export const PLUGIN_UI_SANDBOX_BRIDGE_MINOR = 0;
+export const PLUGIN_UI_SANDBOX_BRIDGE_MINOR = 1;
 export const PLUGIN_UI_SANDBOX_UI_PROTOCOL = "yoao-sandbox-ui/v1";
 export const PLUGIN_UI_SANDBOX_MAX_SCRIPT_BYTES = 131_072;
 export const PLUGIN_UI_SANDBOX_ENTRY_FILENAME = "panel.worker.js";
@@ -17,6 +34,14 @@ export const PLUGIN_UI_SANDBOX_BASE_CAPABILITIES = Object.freeze([
   "action.seek_frame",
   "action.invoke_rpc",
 ]);
+export const PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES = Object.freeze([
+  "image.analyze_read_only",
+  "overlay.heatmap_2d",
+]);
+export const PLUGIN_UI_SANDBOX_SUPPORTED_CAPABILITIES = Object.freeze([
+  ...PLUGIN_UI_SANDBOX_BASE_CAPABILITIES,
+  ...PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES,
+]);
 export const PLUGIN_UI_SANDBOX_SUMMARY_FIELD_NAMES = Object.freeze([
   "label",
   "type",
@@ -29,6 +54,7 @@ export const PLUGIN_UI_SANDBOX_ALLOWED_ACTIONS = Object.freeze([
   "focus_annotation",
   "seek_frame",
   "invoke_rpc",
+  "analyze_image",
 ]);
 export const PLUGIN_UI_SANDBOX_TREE_MAX_DEPTH = 8;
 export const PLUGIN_UI_SANDBOX_TREE_MAX_NODES = 500;
@@ -58,47 +84,23 @@ const ACTION_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/;
 const TARGET_SET = new Set(PLUGIN_UI_SANDBOX_TARGETS);
 const MEDIA_SET = new Set(PLUGIN_UI_SANDBOX_MEDIA_TYPES);
 const DATA_SOURCE_SET = new Set(PLUGIN_UI_SANDBOX_DATA_SOURCES);
-const BASE_CAP_SET = new Set(PLUGIN_UI_SANDBOX_BASE_CAPABILITIES);
+const SUPPORTED_CAP_SET = new Set(PLUGIN_UI_SANDBOX_SUPPORTED_CAPABILITIES);
 const SUMMARY_FIELD_SET = new Set(PLUGIN_UI_SANDBOX_SUMMARY_FIELD_NAMES);
 const ALLOWED_ACTION_SET = new Set(PLUGIN_UI_SANDBOX_ALLOWED_ACTIONS);
 const ACTION_TO_CAP = Object.freeze({
   focus_annotation: "action.focus_annotation",
   seek_frame: "action.seek_frame",
   invoke_rpc: "action.invoke_rpc",
+  analyze_image: "image.analyze_read_only",
 });
 const TONE_SET = new Set(["neutral", "info", "positive", "caution", "danger"]);
 const ALERT_TONE_SET = new Set(["info", "positive", "caution", "danger"]);
 const DIFF_KIND_SET = new Set(["equal", "insert", "delete", "replace"]);
 const BUTTON_STYLE_SET = new Set(["default", "primary", "ghost"]);
-const INPUT_KIND_SET = new Set(["text", "search", "number"]);
-
-function isPlainObject(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function hasControlChars(value, allowMultiline = false) {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (allowMultiline && (code === 0x0a || code === 0x09)) continue;
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function validateText(value, maxLen, path, allowMultiline = false) {
-  if (
-    typeof value !== "string" ||
-    !value ||
-    value !== value.trim() ||
-    value.length > maxLen ||
-    hasControlChars(value, allowMultiline)
-  ) {
-    throw new Error(`${path}: must be 1..${maxLen} trimmed printable characters`);
-  }
-  return value;
-}
+const INPUT_KIND_SET = new Set(["text", "search", "number", "range"]);
+const ACTION_REF_KEYS = new Set(["id", "label", "action_ref", "style", "disabled"]);
+const ANALYZE_IMAGE_KEYS = new Set(["id", "label", "kind", "model_id", "target", "params", "style", "disabled"]);
+const HEATMAP_DISPLAY_KEYS = new Set(["result_ref", "visible", "colormap", "opacity"]);
 
 export function validateSandboxEntryPath(value, path = "sandbox.entry") {
   const cleaned = validateText(value, 128, path);
@@ -200,6 +202,9 @@ export function validateSandboxSpec(sandbox, path = "sandbox") {
       ? PLUGIN_UI_SANDBOX_BRIDGE_VERSION
       : sandbox.bridge_version;
   parseBridgeVersion(bridgeVersion, `${path}.bridge_version`);
+  if (bridgeVersion.length > 16) {
+    throw new Error(`${path}.bridge_version: must be at most 16 characters`);
+  }
 
   if (
     !Array.isArray(sandbox.required_capabilities) ||
@@ -210,7 +215,7 @@ export function validateSandboxSpec(sandbox, path = "sandbox") {
   }
   const capSeen = new Set();
   for (const cap of sandbox.required_capabilities) {
-    if (typeof cap !== "string" || !BASE_CAP_SET.has(cap) || capSeen.has(cap)) {
+    if (typeof cap !== "string" || !SUPPORTED_CAP_SET.has(cap) || capSeen.has(cap)) {
       throw new Error(`${path}.required_capabilities: unsupported or duplicate capability ${String(cap)}`);
     }
     capSeen.add(cap);
@@ -219,8 +224,8 @@ export function validateSandboxSpec(sandbox, path = "sandbox") {
     throw new Error(`${path}.data_source: must be 'task_summary' or 'backend_rpc'`);
   }
   const allowedActions = sandbox.allowed_actions === undefined ? [] : sandbox.allowed_actions;
-  if (!Array.isArray(allowedActions) || allowedActions.length > 3) {
-    throw new Error(`${path}.allowed_actions: must be an array of <= 3 items`);
+  if (!Array.isArray(allowedActions) || allowedActions.length > 4) {
+    throw new Error(`${path}.allowed_actions: must be an array of <= 4 items`);
   }
   const actionSeen = new Set();
   for (const action of allowedActions) {
@@ -269,15 +274,22 @@ export function validateSandboxSpec(sandbox, path = "sandbox") {
     if (!capSeen.has("summary.read")) {
       throw new Error(`${path}.required_capabilities: must include 'summary.read'`);
     }
-    if (capSeen.has("rpc.read_only") || capSeen.has("action.invoke_rpc") || actionSeen.has("invoke_rpc")) {
-      throw new Error(`${path}: task_summary panels cannot use backend RPC capabilities or actions`);
+    if (
+      capSeen.has("rpc.read_only") ||
+      capSeen.has("action.invoke_rpc") ||
+      capSeen.has("image.analyze_read_only") ||
+      capSeen.has("overlay.heatmap_2d") ||
+      actionSeen.has("invoke_rpc") ||
+      actionSeen.has("analyze_image")
+    ) {
+      throw new Error(`${path}: task_summary panels cannot use backend RPC or image analysis capabilities`);
     }
   } else {
     if (sandbox.summary_fields !== undefined && sandbox.summary_fields !== null) {
       throw new Error(`${path}.summary_fields: not allowed when data_source='backend_rpc'`);
     }
-    if (!capSeen.has("rpc.read_only")) {
-      throw new Error(`${path}.required_capabilities: must include 'rpc.read_only'`);
+    if (!capSeen.has("rpc.read_only") && !capSeen.has("image.analyze_read_only")) {
+      throw new Error(`${path}.required_capabilities: must include 'rpc.read_only' or 'image.analyze_read_only'`);
     }
     if (capSeen.has("summary.read")) {
       throw new Error(`${path}: backend_rpc panels cannot request 'summary.read'`);
@@ -402,7 +414,20 @@ function validateSandboxNode(node, depth, counter, path) {
   }
   if (type === "input") {
     for (const k of Object.keys(node)) {
-      if (!["type", "label", "value", "placeholder", "input_type", "event_id", "disabled"].includes(k)) {
+      if (
+        ![
+          "type",
+          "label",
+          "value",
+          "placeholder",
+          "input_type",
+          "min",
+          "max",
+          "step",
+          "event_id",
+          "disabled",
+        ].includes(k)
+      ) {
         throw new Error(`${path}.${k}: unexpected key`);
       }
     }
@@ -419,6 +444,14 @@ function validateSandboxNode(node, depth, counter, path) {
       event_id: validateEventId(node.event_id, `${path}.event_id`),
       disabled,
     };
+    for (const bk of ["min", "max", "step"]) {
+      if (node[bk] !== undefined && node[bk] !== null) {
+        if (typeof node[bk] !== "number" || !Number.isFinite(node[bk])) {
+          throw new Error(`${path}.${bk}: must be finite number`);
+        }
+        out[bk] = node[bk];
+      }
+    }
     if (node.label !== undefined && node.label !== null) out.label = validateText(node.label, 64, `${path}.label`);
     if (node.placeholder !== undefined && node.placeholder !== null) {
       out.placeholder = validateText(node.placeholder, 96, `${path}.placeholder`);
@@ -586,10 +619,20 @@ function validateSandboxNode(node, depth, counter, path) {
   throw new Error(`${path}.type: unsupported sandbox node type '${String(type)}'`);
 }
 
+function validateAnalysisParam(value, path) {
+  if (value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) {
+    return;
+  }
+  if (!Array.isArray(value) && !isPlainObject(value)) {
+    throw new Error(`${path}: must contain only finite JSON values`);
+  }
+  for (const key of Object.keys(value)) validateAnalysisParam(value[key], `${path}.${key}`);
+}
+
 export function validateSandboxUiTree(payload) {
   if (!isPlainObject(payload)) throw new Error("sandbox UI payload must be an object");
   for (const k of Object.keys(payload)) {
-    if (!["protocol", "root", "host_actions"].includes(k)) {
+    if (!["protocol", "root", "host_actions", "heatmap_display"].includes(k)) {
       throw new Error(`sandbox UI payload has unexpected key: ${k}`);
     }
   }
@@ -597,7 +640,7 @@ export function validateSandboxUiTree(payload) {
     throw new Error(`sandbox UI protocol must be '${PLUGIN_UI_SANDBOX_UI_PROTOCOL}'`);
   }
   const root = validateSandboxNode(payload.root, 1, { count: 0 }, "root");
-  const rawActions = payload.host_actions ?? [];
+  const { host_actions: rawActions = [] } = payload;
   if (!Array.isArray(rawActions) || rawActions.length > PLUGIN_UI_SANDBOX_MAX_HOST_ACTIONS) {
     throw new Error(`host_actions must be an array of <= ${PLUGIN_UI_SANDBOX_MAX_HOST_ACTIONS}`);
   }
@@ -605,12 +648,37 @@ export function validateSandboxUiTree(payload) {
   const hostActions = rawActions.map((act, i) => {
     const ap = `host_actions[${i}]`;
     if (!isPlainObject(act)) throw new Error(`${ap}: must be object`);
+    assertAllowedKeys(act, act.kind === "analyze_image" ? ANALYZE_IMAGE_KEYS : ACTION_REF_KEYS, ap);
     const id = validateText(act.id, 64, `${ap}.id`);
     if (seenIds.has(id)) throw new Error(`${ap}.id: duplicate`);
     seenIds.add(id);
-    const style = act.style ?? "default";
-    const disabled = act.disabled ?? false;
+    const { style = "default", disabled = false } = act;
     if (!BUTTON_STYLE_SET.has(style) || typeof disabled !== "boolean") throw new Error(`${ap}: invalid`);
+    if (act.kind === "analyze_image") {
+      const modelId = validateText(act.model_id, 128, `${ap}.model_id`);
+      const { target = {}, params = {} } = act;
+      if (!isPlainObject(target)) throw new Error(`${ap}.target: must be an object`);
+      const keys = Object.keys(target);
+      if (keys.length > PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTION_GROUPS) {
+        throw new Error(`${ap}.target: must have <= ${PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTION_GROUPS} keys`);
+      }
+      for (const key of keys) {
+        validatePluginUiIdentifier(key, `${ap}.target key`);
+        validateText(target[key], 128, `${ap}.target.${key}`);
+      }
+      if (!isPlainObject(params)) throw new Error(`${ap}.params: must be an object`);
+      if (act.params !== undefined) validateAnalysisParam(params, `${ap}.params`);
+      return {
+        id,
+        label: validateText(act.label, 64, `${ap}.label`),
+        kind: "analyze_image",
+        model_id: modelId,
+        target,
+        params,
+        style,
+        disabled,
+      };
+    }
     return {
       id,
       label: validateText(act.label, 64, `${ap}.label`),
@@ -620,6 +688,21 @@ export function validateSandboxUiTree(payload) {
     };
   });
   const out = { protocol: PLUGIN_UI_SANDBOX_UI_PROTOCOL, root, host_actions: hostActions };
+  if (payload.heatmap_display === null) {
+    out.heatmap_display = null;
+  } else if (payload.heatmap_display !== undefined) {
+    const hd = payload.heatmap_display;
+    if (!isPlainObject(hd)) throw new Error("heatmap_display must be an object or null");
+    assertAllowedKeys(hd, HEATMAP_DISPLAY_KEYS, "heatmap_display");
+    const resultRef = validateActionRef(hd.result_ref, "heatmap_display.result_ref");
+    if (typeof hd.visible !== "boolean") throw new Error("heatmap_display.visible must be boolean");
+    const { colormap = "inferno", opacity = 0.55 } = hd;
+    if (!PLUGIN_UI_HEATMAP_COLORMAPS.includes(colormap)) throw new Error("heatmap_display.colormap is invalid");
+    if (typeof opacity !== "number" || !Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+      throw new Error("heatmap_display.opacity must be in [0, 1]");
+    }
+    out.heatmap_display = { result_ref: resultRef, visible: hd.visible, colormap, opacity };
+  }
   const json = JSON.stringify(out);
   const byteLen =
     typeof TextEncoder !== "undefined" ? new TextEncoder().encode(json).length : json.length;

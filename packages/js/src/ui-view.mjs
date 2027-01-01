@@ -1,4 +1,20 @@
-import { validateSandboxSpec } from "./sandbox-bridge.mjs";
+import {
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_TIMEOUT_MS,
+  PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL,
+  validateImageAnalysisSpec,
+} from "./image-analysis.mjs";
+import {
+  PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES,
+  validateSandboxSpec,
+} from "./sandbox-bridge.mjs";
+import {
+  UiViewValidationError,
+  assertAllowedKeys,
+  hasControlChars,
+  isPlainObject,
+  validateCanonicalText,
+  validatePluginUiIdentifier,
+} from "./ui-validation.mjs";
 
 export const PLUGIN_UI_VIEW_PROTOCOL = "yoao-ui-view/v1";
 export const PLUGIN_UI_PROPOSAL_PROTOCOL = "yoao-ui-proposal/v1";
@@ -10,7 +26,11 @@ export const PLUGIN_UI_CONTEXTS = Object.freeze([
   "review:image",
   "review:video",
 ]);
-export const PLUGIN_UI_RPC_OUTPUT_KINDS = Object.freeze(["ui_view", "proposal_bundle"]);
+export const PLUGIN_UI_RPC_OUTPUT_KINDS = Object.freeze([
+  "ui_view",
+  "proposal_bundle",
+  "image_analysis_heatmap",
+]);
 export const PLUGIN_UI_NODE_TYPES = Object.freeze([
   "section",
   "kv_list",
@@ -52,8 +72,6 @@ export const PLUGIN_UI_MAX_INPUT_SCHEMA_PROPERTIES = 32;
 export const PLUGIN_UI_MAX_INPUT_SCHEMA_DEPTH = 4;
 export const PLUGIN_UI_VIEW_MAX_DEPTH = 4;
 export const PLUGIN_UI_VIEW_MAX_NODES = 200;
-
-export const PLUGIN_UI_IDENTIFIER_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
 
 const FORBIDDEN_SCHEMA_KEYS = new Set([
   "$ref",
@@ -105,70 +123,6 @@ const ALLOWED_SCHEMA_KEYS = new Set([
   "additionalProperties",
   "readOnly",
 ]);
-
-export class UiViewValidationError extends Error {
-  constructor(path, reason) {
-    super(path ? `${path}: ${reason}` : reason);
-    this.name = "UiViewValidationError";
-    this.path = path;
-    this.reason = reason;
-  }
-}
-
-function isPlainObject(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function assertAllowedKeys(obj, allowed, path) {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new UiViewValidationError(path ? `${path}.${key}` : key, "unexpected field");
-    }
-  }
-}
-
-function hasControlChars(value, allowMultiline = false) {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (allowMultiline && (code === 0x0a || code === 0x09)) continue;
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function validateCanonicalText(value, maxLength, path, allowMultiline = false) {
-  if (
-    typeof value !== "string" ||
-    !value ||
-    value !== value.trim() ||
-    value.length > maxLength ||
-    hasControlChars(value, allowMultiline)
-  ) {
-    throw new UiViewValidationError(
-      path,
-      `must be 1..${maxLength} trimmed printable characters`,
-    );
-  }
-  return value;
-}
-
-export function validatePluginUiIdentifier(value, path = "identifier") {
-  if (
-    typeof value !== "string" ||
-    value.length < 1 ||
-    value.length > 64 ||
-    hasControlChars(value) ||
-    !PLUGIN_UI_IDENTIFIER_RE.test(value)
-  ) {
-    throw new UiViewValidationError(
-      path,
-      "must be a single-segment controlled identifier matching ^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
-    );
-  }
-  return value;
-}
 
 function validateJsonValueBounds(value, depth, maxDepth, path) {
   if (depth > maxDepth) {
@@ -363,6 +317,7 @@ const UI_PANEL_KEYS = new Set([
   "proposal_methods",
   "initial_method",
   "sandbox",
+  "image_analysis",
 ]);
 const UI_RPC_METHOD_KEYS = new Set([
   "name",
@@ -371,9 +326,47 @@ const UI_RPC_METHOD_KEYS = new Set([
   "output_kind",
   "view_protocol",
   "proposal_protocol",
+  "analysis_protocol",
   "timeout_ms",
   "input_schema",
 ]);
+
+function validatePanelAnalysis(panel, sandbox, methodMap, path) {
+  const { image_analysis: spec, contexts, methods } = panel;
+  const caps = sandbox.required_capabilities;
+  const canAnalyze = sandbox.allowed_actions.includes("analyze_image");
+  if (spec == null) {
+    if (canAnalyze || PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES.some((cap) => caps.includes(cap))) {
+      throw new UiViewValidationError(`${path}.image_analysis`, "required for image analysis capabilities or actions");
+    }
+    return;
+  }
+
+  validateImageAnalysisSpec(spec, `${path}.image_analysis`);
+  if (!contexts.some((ctx) => ctx.endsWith(":image"))) {
+    throw new UiViewValidationError(`${path}.contexts`, "image_analysis requires at least one image context");
+  }
+  if (!methods?.length && contexts.some((ctx) => ctx.endsWith(":video"))) {
+    throw new UiViewValidationError(`${path}.contexts`, "image_analysis-only panels cannot declare video contexts");
+  }
+  for (const cap of PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES) {
+    if (!caps.includes(cap)) {
+      throw new UiViewValidationError(`${path}.sandbox.required_capabilities`, `must include '${cap}'`);
+    }
+  }
+  if (!canAnalyze) {
+    throw new UiViewValidationError(`${path}.sandbox.allowed_actions`, "must include 'analyze_image'");
+  }
+  if (methods?.includes(spec.method) || panel.initial_method === spec.method) {
+    throw new UiViewValidationError(`${path}.image_analysis.method`, "must not be in methods or used as initial_method");
+  }
+  if (methodMap.get(spec.method) !== "image_analysis_heatmap") {
+    throw new UiViewValidationError(
+      `${path}.image_analysis.method`,
+      "must reference a declared read_only=true image_analysis_heatmap RPC method",
+    );
+  }
+}
 
 export function validatePluginUiManifest(ui, path = "ui") {
   if (!isPlainObject(ui)) {
@@ -410,17 +403,26 @@ export function validatePluginUiManifest(ui, path = "ui") {
     }
     const outputKind = m.output_kind === undefined ? "ui_view" : m.output_kind;
     if (!OUTPUT_KIND_SET.has(outputKind)) {
-      throw new UiViewValidationError(`${mPath}.output_kind`, "must be 'ui_view' or 'proposal_bundle'");
+      throw new UiViewValidationError(`${mPath}.output_kind`, `must be one of ${PLUGIN_UI_RPC_OUTPUT_KINDS.join(", ")}`);
     }
-    if (m.read_only === true && outputKind !== "ui_view") {
-      throw new UiViewValidationError(`${mPath}.output_kind`, "read_only=true must use 'ui_view'");
+    const isAnalysis = outputKind === "image_analysis_heatmap";
+    if (m.read_only && outputKind === "proposal_bundle") {
+      throw new UiViewValidationError(`${mPath}.output_kind`, "read_only=true must use 'ui_view' or 'image_analysis_heatmap'");
     }
     if (m.read_only === false && outputKind !== "proposal_bundle") {
       throw new UiViewValidationError(`${mPath}.output_kind`, "read_only=false must use 'proposal_bundle'");
     }
     const viewProtocol = m.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : m.view_protocol;
-    if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
+    if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL && !(viewProtocol === null && outputKind !== "ui_view")) {
       throw new UiViewValidationError(`${mPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+    }
+    if (m.analysis_protocol != null) {
+      if (!isAnalysis) {
+        throw new UiViewValidationError(`${mPath}.analysis_protocol`, "only allowed on image_analysis_heatmap methods");
+      }
+      if (m.analysis_protocol !== PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL) {
+        throw new UiViewValidationError(`${mPath}.analysis_protocol`, `must be '${PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL}'`);
+      }
     }
     if (m.proposal_protocol !== undefined && m.proposal_protocol !== null) {
       if (m.read_only === true) {
@@ -431,16 +433,14 @@ export function validatePluginUiManifest(ui, path = "ui") {
       }
     }
     const timeoutMs = m.timeout_ms === undefined ? 5000 : m.timeout_ms;
-    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > PLUGIN_UI_MAX_TIMEOUT_MS) {
-      throw new UiViewValidationError(
-        `${mPath}.timeout_ms`,
-        `must be an integer in 1..${PLUGIN_UI_MAX_TIMEOUT_MS}`,
-      );
+    const maxTimeout = isAnalysis ? PLUGIN_UI_IMAGE_ANALYSIS_MAX_TIMEOUT_MS : PLUGIN_UI_MAX_TIMEOUT_MS;
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > maxTimeout) {
+      throw new UiViewValidationError(`${mPath}.timeout_ms`, `must be an integer in 1..${maxTimeout}`);
     }
     if (m.input_schema !== undefined) {
       validateBoundedInputSchema(m.input_schema, `${mPath}.input_schema`);
     }
-    methodMap.set(name, { name, readOnly: m.read_only, outputKind, viewProtocol });
+    methodMap.set(name, outputKind);
   }
 
   const seenPanelIds = new Set();
@@ -483,6 +483,14 @@ export function validatePluginUiManifest(ui, path = "ui") {
       seenContexts.add(ctx);
     }
 
+    for (const key of ["methods", "proposal_methods"]) {
+      if (p[key] !== undefined && (!Array.isArray(p[key]) || p[key].length > PLUGIN_UI_MAX_RPC_METHODS)) {
+        throw new UiViewValidationError(`${pPath}.${key}`, `must be an array of <= ${PLUGIN_UI_MAX_RPC_METHODS} methods`);
+      }
+    }
+    if (p.image_analysis != null && (renderer !== "webview" || p.sandbox?.data_source !== "backend_rpc")) {
+      throw new UiViewValidationError(`${pPath}.image_analysis`, "only allowed on backend_rpc webview panels");
+    }
     if (renderer === "webview") {
       if (p.sandbox === undefined || p.sandbox === null) {
         throw new UiViewValidationError(`${pPath}.sandbox`, "is required when renderer='webview'");
@@ -493,14 +501,14 @@ export function validatePluginUiManifest(ui, path = "ui") {
       } catch (err) {
         throw new UiViewValidationError(`${pPath}.sandbox`, err.message);
       }
-      if (Array.isArray(p.proposal_methods) && p.proposal_methods.length > 0) {
+      if (p.proposal_methods?.length) {
         throw new UiViewValidationError(
           `${pPath}.proposal_methods`,
           "webview panels are read-only and must not declare proposal_methods",
         );
       }
       if (validatedSandbox.data_source === "task_summary") {
-        if ((p.methods && p.methods.length > 0) || (p.initial_method !== undefined && p.initial_method !== null)) {
+        if (p.methods?.length || p.initial_method != null) {
           throw new UiViewValidationError(
             pPath,
             "task_summary webview panels must not declare methods or initial_method",
@@ -514,25 +522,21 @@ export function validatePluginUiManifest(ui, path = "ui") {
         }
         continue;
       }
-      const viewProtocol = p.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : p.view_protocol;
-      if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
-        throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+      validatePanelAnalysis(p, validatedSandbox, methodMap, pPath);
+      if (p.image_analysis != null && !p.methods?.length) {
+        if (p.initial_method != null || p.view_protocol != null) {
+          throw new UiViewValidationError(pPath, "image_analysis-only panels must not declare initial_method or view_protocol");
+        }
+        continue;
       }
-    } else {
-      if (p.sandbox !== undefined && p.sandbox !== null) {
-        throw new UiViewValidationError(`${pPath}.sandbox`, "is only allowed when renderer='webview'");
-      }
-      const viewProtocol = p.view_protocol === undefined ? PLUGIN_UI_VIEW_PROTOCOL : p.view_protocol;
-      if (viewProtocol !== PLUGIN_UI_VIEW_PROTOCOL) {
-        throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
-      }
+    } else if (p.sandbox != null) {
+      throw new UiViewValidationError(`${pPath}.sandbox`, "is only allowed when renderer='webview'");
     }
 
-    if (
-      !Array.isArray(p.methods) ||
-      p.methods.length < 1 ||
-      p.methods.length > PLUGIN_UI_MAX_RPC_METHODS
-    ) {
+    if (p.view_protocol != null && p.view_protocol !== PLUGIN_UI_VIEW_PROTOCOL) {
+      throw new UiViewValidationError(`${pPath}.view_protocol`, `must be '${PLUGIN_UI_VIEW_PROTOCOL}'`);
+    }
+    if (!p.methods?.length) {
       throw new UiViewValidationError(`${pPath}.methods`, "must be a non-empty array");
     }
     const seenMethods = new Set();
@@ -547,8 +551,7 @@ export function validatePluginUiManifest(ui, path = "ui") {
           `references undeclared RPC method ${methodName}`,
         );
       }
-      const methodInfo = methodMap.get(methodName);
-      if (methodInfo.readOnly !== true || methodInfo.outputKind !== "ui_view") {
+      if (methodMap.get(methodName) !== "ui_view") {
         throw new UiViewValidationError(
           `${pPath}.methods[${m}]`,
           `panel read-only method ${methodName} must be read_only=true ui_view`,
@@ -557,9 +560,6 @@ export function validatePluginUiManifest(ui, path = "ui") {
       seenMethods.add(methodName);
     }
     if (p.proposal_methods !== undefined) {
-      if (!Array.isArray(p.proposal_methods) || p.proposal_methods.length > PLUGIN_UI_MAX_RPC_METHODS) {
-        throw new UiViewValidationError(`${pPath}.proposal_methods`, "must be an array");
-      }
       const seenProposalMethods = new Set();
       for (let pm = 0; pm < p.proposal_methods.length; pm += 1) {
         const pmName = validatePluginUiIdentifier(
@@ -582,7 +582,7 @@ export function validatePluginUiManifest(ui, path = "ui") {
             `references undeclared proposal method ${pmName}`,
           );
         }
-        if (pmInfo.readOnly !== false || pmInfo.outputKind !== "proposal_bundle") {
+        if (pmInfo !== "proposal_bundle") {
           throw new UiViewValidationError(
             `${pPath}.proposal_methods[${pm}]`,
             `proposal method ${pmName} must be read_only=false proposal_bundle`,

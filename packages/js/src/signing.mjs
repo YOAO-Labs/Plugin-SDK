@@ -1,4 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { validateBackendArtifact, validateManifest } from "./manifest.mjs";
 
 export const PLUGIN_SIGNATURE_SCHEMA = "yoao-plugin-signature/v1";
 export const PLUGIN_SIGNATURE_ALGORITHM = "ed25519";
@@ -15,6 +16,13 @@ function sha256(bytes) {
 }
 
 export function buildPluginSignaturePayload(manifest, backendArtifact = null) {
+  validateManifest(manifest);
+  if (backendArtifact !== null) validateBackendArtifact(backendArtifact);
+  return signaturePayload(manifest, backendArtifact);
+}
+
+// Verify previously signed documents without applying newer authoring rules.
+function signaturePayload(manifest, backendArtifact) {
   const point = manifest.extension_point;
   if (point === "workbench" && backendArtifact !== null) {
     throw new Error("pure-frontend workbench plugins must not bind a backend_artifact");
@@ -86,7 +94,7 @@ export function signPluginManifest(manifest, { privateKeyPem, keyId, backendArti
 }
 
 export function verifyPluginSignature(manifest, signatureDoc, { backendArtifact = null } = {}) {
-  const payload = buildPluginSignaturePayload(manifest, backendArtifact);
+  const payload = signaturePayload(manifest, backendArtifact);
   const bytes = Buffer.from(canonicalizeJson(payload));
   if (signatureDoc?.schema !== PLUGIN_SIGNATURE_SCHEMA ||
       signatureDoc.algorithm !== PLUGIN_SIGNATURE_ALGORITHM ||

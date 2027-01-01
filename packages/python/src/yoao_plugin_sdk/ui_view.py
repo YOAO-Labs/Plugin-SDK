@@ -31,7 +31,7 @@ PLUGIN_UI_CONTEXTS: tuple[str, ...] = (
     "review:image",
     "review:video",
 )
-PLUGIN_UI_RPC_OUTPUT_KINDS: tuple[str, ...] = ("ui_view", "proposal_bundle")
+PLUGIN_UI_RPC_OUTPUT_KINDS: tuple[str, ...] = ("ui_view", "proposal_bundle", "image_analysis_heatmap")
 PLUGIN_UI_NODE_TYPES: tuple[str, ...] = (
     "section",
     "kv_list",
@@ -78,7 +78,7 @@ PluginUiContext = Literal[
     "review:image",
     "review:video",
 ]
-PluginUiRpcOutputKind = Literal["ui_view", "proposal_bundle"]
+PluginUiRpcOutputKind = Literal["ui_view", "proposal_bundle", "image_analysis_heatmap"]
 PluginUiProposalProtocol = Literal["yoao-ui-proposal/v1"]
 PluginUiTone = Literal["neutral", "info", "positive", "caution", "danger"]
 PluginUiAlertTone = Literal["info", "positive", "caution", "danger"]
@@ -379,6 +379,15 @@ def validate_bounded_input_schema(
     return validated
 
 
+def _webview_contract():
+    # Core SDK installations can validate declarative panels without yoao-sdk.
+    try:
+        from yoao.contracts.plugin import ui
+    except ImportError as exc:
+        raise ValueError("webview requires yoao-sdk[protocol] with sandbox support") from exc
+    return ui
+
+
 class PluginUiRpcMethodV1(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -388,9 +397,12 @@ class PluginUiRpcMethodV1(BaseModel):
     description: StrictStr | None = None
     read_only: StrictBool
     output_kind: PluginUiRpcOutputKind = "ui_view"
-    view_protocol: PluginUiViewProtocol = PLUGIN_UI_VIEW_PROTOCOL
+    view_protocol: PluginUiViewProtocol | None = PLUGIN_UI_VIEW_PROTOCOL
     proposal_protocol: PluginUiProposalProtocol | None = None
-    timeout_ms: StrictInt = Field(default=5000, gt=0, le=PLUGIN_UI_MAX_TIMEOUT_MS)
+    analysis_protocol: Literal["yoao-image-analysis/v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    timeout_ms: StrictInt = Field(default=5000, gt=0)
     input_schema: dict[str, Any] = Field(
         default_factory=lambda: {
             "type": "object",
@@ -420,6 +432,17 @@ class PluginUiRpcMethodV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_intent(self) -> PluginUiRpcMethodV1:
+        if self.output_kind == "image_analysis_heatmap":
+            method = _webview_contract().PluginUiRpcMethodV1.model_validate(
+                self.model_dump(exclude_unset=True)
+            )
+            object.__setattr__(self, "view_protocol", method.view_protocol)
+            object.__setattr__(self, "analysis_protocol", method.analysis_protocol)
+            return self
+        if self.timeout_ms > PLUGIN_UI_MAX_TIMEOUT_MS:
+            raise ValueError(f"RPC timeout_ms must be <= {PLUGIN_UI_MAX_TIMEOUT_MS}")
+        if self.analysis_protocol is not None or self.view_protocol != PLUGIN_UI_VIEW_PROTOCOL:
+            raise ValueError("invalid protocol for non-analysis RPC method")
         if self.read_only is True:
             if self.output_kind != "ui_view":
                 raise ValueError("read_only=true RPC methods must use output_kind='ui_view'")
@@ -447,15 +470,14 @@ class PluginUiPanelV1(BaseModel):
     slot: PluginUiSlot = "workbench.inspector"
     renderer: PluginUiRenderer = "declarative"
     sandbox: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
-    view_protocol: PluginUiViewProtocol = PLUGIN_UI_VIEW_PROTOCOL
+    image_analysis: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    view_protocol: PluginUiViewProtocol | None = PLUGIN_UI_VIEW_PROTOCOL
     contexts: list[PluginUiContext] = Field(min_length=1, max_length=4)
-    methods: list[StrictStr] = Field(min_length=1, max_length=PLUGIN_UI_MAX_RPC_METHODS)
+    methods: list[StrictStr] = Field(default_factory=list, max_length=PLUGIN_UI_MAX_RPC_METHODS)
     proposal_methods: list[StrictStr] = Field(
         default_factory=list, max_length=PLUGIN_UI_MAX_RPC_METHODS
     )
-    initial_method: StrictStr = Field(
-        min_length=1, max_length=64, pattern=PLUGIN_UI_IDENTIFIER_PATTERN
-    )
+    initial_method: StrictStr | None = None
 
     @field_validator("id")
     @classmethod
@@ -509,7 +531,9 @@ class PluginUiPanelV1(BaseModel):
 
     @field_validator("initial_method")
     @classmethod
-    def _validate_initial_method(cls, value: str) -> str:
+    def _validate_initial_method(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return validate_plugin_ui_identifier(value, label="panels[].initial_method")
 
     @model_validator(mode="after")
@@ -517,14 +541,13 @@ class PluginUiPanelV1(BaseModel):
         if self.renderer == "webview":
             if not self.sandbox or self.sandbox.get("data_source") != "backend_rpc" or self.proposal_methods:
                 raise ValueError("inference webviews require a read-only backend_rpc sandbox")
-            # Keep the base SDK independent of the optional inference protocol package.
-            try:
-                from yoao.contracts.plugin.ui import PluginUiSandboxSpecV1
-            except ImportError as exc:
-                raise ValueError("webview requires yoao-sdk[protocol] with sandbox support") from exc
-            PluginUiSandboxSpecV1.model_validate(self.sandbox)
-        elif self.sandbox is not None:
-            raise ValueError("declarative panels cannot declare a sandbox")
+            panel = _webview_contract().PluginUiPanelV1.model_validate(self.model_dump(exclude_unset=True))
+            object.__setattr__(self, "view_protocol", panel.view_protocol)
+            return self
+        if self.sandbox is not None or self.image_analysis is not None:
+            raise ValueError("declarative panels cannot declare a sandbox or image_analysis")
+        if self.view_protocol is None:
+            raise ValueError("declarative panels require a view_protocol")
         if self.initial_method not in self.methods:
             raise ValueError(
                 f"panels[].initial_method {self.initial_method!r} must be listed in panels[].methods"
@@ -544,6 +567,9 @@ class PluginUiManifestV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_cross_references(self) -> PluginUiManifestV1:
+        if any(panel.image_analysis is not None for panel in self.panels):
+            _webview_contract().PluginUiManifestV1.model_validate(self.model_dump(exclude_none=True))
+            return self
         if len({panel.id for panel in self.panels}) != len(self.panels):
             raise ValueError("ui.panels ids must be unique")
         method_map: dict[str, PluginUiRpcMethodV1] = {}
