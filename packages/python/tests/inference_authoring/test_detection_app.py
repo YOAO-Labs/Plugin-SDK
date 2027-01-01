@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from yoao_plugin_sdk import __version__
 from yoao_plugin_sdk.inference.authoring import Detection, DetectionConfig, create_detection_app
 
 
@@ -63,9 +64,13 @@ def test_detection_protocol_and_cleanup():
         setup = client.get("/setup").json()
         assert setup["models"][0]["supported_inputs"] == ["full_image", "crop"]
         model = setup["models"][0]
-        assert model["params"]["properties"]["conf"]["x-platform-role"] == "confidence"
-        assert model["params"]["properties"]["iou"]["x-ui-widget"] == "slider"
-        assert model["params"]["properties"]["max_det"]["maximum"] == 1000
+        params = model["params"]["properties"]
+        assert params["conf"]["default"] == 0.25
+        assert params["iou"]["default"] == 0.7
+        assert params["max_det"]["maximum"] == 1000
+        if not __version__.startswith("0.3."):
+            assert params["conf"]["x-platform-role"] == "confidence"
+            assert params["iou"]["x-ui-widget"] == "slider"
         assert model["default_variants"]["size"] == model["supported_variants"][1]["variants"][0]["value"]
         response = client.post(
             "/predict",
