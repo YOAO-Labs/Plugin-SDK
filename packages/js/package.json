@@ -1,6 +1,6 @@
 {
   "name": "@yoao/plugin-sdk",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Zero-dependency JavaScript/TypeScript SDK for YOAO plugins (manifest validation, declarative themes, trainers, and format adapters).",
   "license": "MIT",
   "homepage": "https://yoao-labs.github.io/YOAO-Docs/plugins/sdk/javascript",
