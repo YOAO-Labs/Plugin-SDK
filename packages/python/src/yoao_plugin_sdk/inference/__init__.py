@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from yoao_plugin_sdk.inference.controls import ParamUi, VariantAxis, VariantOption
+from yoao_plugin_sdk.inference.tracker_ui import TrackerUi, validate_tracker_ui
 from yoao_plugin_sdk.inference.ui_modes import (
     MAX_INFERENCE_UI_MODES,
     MAX_UI_MODE_DEFAULT_PARAMS,
@@ -168,6 +170,11 @@ __all__ = [
     "GpuManagedMode",
     "create_detection_app",
     "load_manifest",
+    "ParamUi",
+    "VariantAxis",
+    "VariantOption",
+    "TrackerUi",
+    "validate_tracker_ui",
     "validate_ui_modes_list",
     "PLUGIN_UI_ACTION_KINDS",
     "PLUGIN_UI_CONTEXTS",

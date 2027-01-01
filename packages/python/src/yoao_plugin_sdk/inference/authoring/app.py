@@ -12,6 +12,8 @@ import httpx
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from yoao_plugin_sdk.inference.controls import ParamUi, VariantAxis, VariantOption
+from yoao.contracts.protocol_v2.roles import PlatformRole
 from yoao_plugin_sdk.inference.runtime.plugin_service import (
     direct_plugin_setup_fields,
     install_plugin_boundary,
@@ -50,9 +52,18 @@ from .types import CpuStandaloneMode, DetectionConfig, DetectionProvider
 
 class Params(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    conf: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
-    iou: float = Field(default=0.7, ge=0, le=1, allow_inf_nan=False)
-    max_det: int = Field(default=300, ge=1, le=1000)
+    conf: float = Field(
+        default=0.25, ge=0, le=1, allow_inf_nan=False, title="置信度阈值",
+        json_schema_extra={"x-platform-role": PlatformRole.CONFIDENCE.value, **ParamUi(widget="slider").hints()},
+    )
+    iou: float = Field(
+        default=0.7, ge=0, le=1, allow_inf_nan=False, title="IoU 阈值",
+        json_schema_extra={"x-platform-role": PlatformRole.IOU.value, **ParamUi(widget="slider").hints()},
+    )
+    max_det: int = Field(
+        default=300, ge=1, le=1000, title="最大检出数",
+        json_schema_extra={"x-platform-role": PlatformRole.MAX_DET.value},
+    )
 
 
 def receipt_digest(receipt: dict) -> str:
@@ -401,11 +412,27 @@ def create_detection_app(
             "residency": residency.model_dump(mode="json"),
         }
 
+    params_schema = Params.model_json_schema()
+    axes = [
+        VariantAxis(
+            key="series", title="系列",
+            variants=[VariantOption(value=config.series, label=config.series)],
+        ),
+        VariantAxis(
+            key="size", title="尺寸",
+            variants=[
+                VariantOption(value=size, label=size, recommended=size == config.default_model)
+                for size in config.catalog
+            ],
+        ),
+    ]
+    supported_variants = [axis.model_dump(exclude_none=True) for axis in axes]
+
     @app.get("/setup")
     async def setup():
         model = {
             "id": "detect",
-            "display_name": "Detection",
+            "display_name": config.display_name,
             "task": "detect",
             "is_interactive": False,
             "composition": "atom",
@@ -418,26 +445,8 @@ def create_detection_app(
             "supported_prompts": ["none"],
             "supported_inputs": ["full_image", "crop"],
             "supported_geometric_outputs": ["bbox"],
-            "supported_variants": [
-                {
-                    "key": "series",
-                    "title": "Series",
-                    "variants": [{"value": config.series, "label": config.series}],
-                },
-                {
-                    "key": "size",
-                    "title": "Size",
-                    "variants": [
-                        {
-                            "value": size,
-                            "label": size,
-                            "recommended": size == config.default_model,
-                        }
-                        for size in config.catalog
-                    ],
-                },
-            ],
-            "params": Params.model_json_schema(),
+            "supported_variants": supported_variants,
+            "params": params_schema,
         }
         result = {
             "protocol_version": PROTOCOL_VERSION,
@@ -450,7 +459,7 @@ def create_detection_app(
             "models": [model],
             **setup_fields,
             "warmup_endpoint": True,
-            "params": Params.model_json_schema(),
+            "params": params_schema,
             "managed_model_compatibility": list(config.managed_model_compatibility),
             "runtime_info": {**setup_fields.get("runtime_info", {}), **runtime_facts()},
         }

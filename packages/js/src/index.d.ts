@@ -53,7 +53,8 @@ export type ExtensionPoint =
   | "inference"
   | "format_adapter"
   | "trainer"
-  | "theme";
+  | "theme"
+  | "workbench";
 
 export type InferenceExecutionMode = "container" | "direct" | "uv_venv";
 export type TargetOs = "linux" | "darwin" | "windows";
@@ -275,11 +276,22 @@ export interface ThemeExtensionManifestV1 extends ExtensionManifestBaseV1 {
   extension?: Record<string, unknown>;
 }
 
+export interface WorkbenchExtensionManifestV1 extends ExtensionManifestBaseV1 {
+  extension_point: "workbench";
+  protocol_version: "yoao-workbench/v1";
+  capabilities: ["workbench_panel"];
+  ui: PluginUiManifestV1;
+  entrypoint?: null;
+  resource?: null;
+  artifact?: null;
+}
+
 export type ExtensionManifestV1 =
   | InferenceExtensionManifestV1
   | TrainerExtensionManifestV1
   | FormatAdapterExtensionManifestV1
-  | ThemeExtensionManifestV1;
+  | ThemeExtensionManifestV1
+  | WorkbenchExtensionManifestV1;
 
 export interface ThemeTokensDocument {
   light?: Record<string, string>;
@@ -563,42 +575,138 @@ export type PluginUiContext =
 export type PluginUiTone = "neutral" | "info" | "positive" | "caution" | "danger";
 export type PluginUiAlertTone = "info" | "positive" | "caution" | "danger";
 
-export type PluginUiRpcMethodV1 =
+export type PluginUiImageAnalysisProtocol = "yoao-image-analysis/v1";
+export type PluginUiImageAnalysisOutputType = "heatmap_2d";
+export type HeatmapColormap = "inferno" | "viridis" | "turbo" | "magma" | "jet" | "grayscale";
+
+export const PLUGIN_UI_IDENTIFIER_RE: RegExp;
+export const PLUGIN_UI_CONTEXTS: readonly PluginUiContext[];
+export const PLUGIN_UI_ACTION_KINDS: readonly PluginUiActionV1["kind"][];
+export const PLUGIN_UI_MAX_TIMEOUT_MS: 15000;
+export const PLUGIN_UI_VIEW_PROTOCOL: "yoao-ui-view/v1";
+export const PLUGIN_UI_RPC_OUTPUT_KINDS: readonly ["ui_view", "proposal_bundle", "image_analysis_heatmap"];
+export type PluginUiRpcOutputKind = (typeof PLUGIN_UI_RPC_OUTPUT_KINDS)[number];
+export const PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL: PluginUiImageAnalysisProtocol;
+export const PLUGIN_UI_IMAGE_ANALYSIS_OUTPUT_TYPES: readonly PluginUiImageAnalysisOutputType[];
+export const PLUGIN_UI_IMAGE_ANALYSIS_MAX_TIMEOUT_MS: 30000;
+export const PLUGIN_UI_IMAGE_ANALYSIS_MAX_MODELS: 16;
+export const PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTION_GROUPS: 8;
+export const PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTIONS: 256;
+export const PLUGIN_UI_HEATMAP_COLORMAPS: readonly HeatmapColormap[];
+
+export interface PluginUiImageAnalysisTargetOptionV1 {
+  value: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface PluginUiImageAnalysisOptionGroupV1 {
+  key: string;
+  label: string;
+  required?: boolean;
+  default?: string | null;
+  options: PluginUiImageAnalysisTargetOptionV1[];
+}
+
+export interface PluginUiImageAnalysisModelSpecV1 {
+  model_id: string;
+  display_name?: string | null;
+  output_types?: PluginUiImageAnalysisOutputType[];
+  target_groups?: PluginUiImageAnalysisOptionGroupV1[];
+  supported_colormaps?: HeatmapColormap[];
+  default_colormap?: HeatmapColormap;
+  default_opacity?: number;
+}
+
+export interface PluginUiImageAnalysisSpecV1 {
+  protocol?: PluginUiImageAnalysisProtocol;
+  method: string;
+  output_types?: PluginUiImageAnalysisOutputType[];
+  models: PluginUiImageAnalysisModelSpecV1[];
+}
+
+interface PluginUiRpcMethodBaseV1 {
+  name: string;
+  description?: string | null;
+  timeout_ms?: number;
+  input_schema?: Record<string, unknown>;
+}
+
+export type PluginUiRpcMethodV1 = PluginUiRpcMethodBaseV1 & (
   | {
-      name: string;
-      description?: string | null;
       read_only: true;
       output_kind?: "ui_view";
       view_protocol?: "yoao-ui-view/v1";
-      timeout_ms?: number;
-      input_schema?: Record<string, unknown>;
+      proposal_protocol?: null;
+      analysis_protocol?: null;
     }
   | {
-      name: string;
-      description?: string | null;
+      read_only: true;
+      output_kind: "image_analysis_heatmap";
+      view_protocol?: "yoao-ui-view/v1" | null;
+      proposal_protocol?: null;
+      analysis_protocol?: PluginUiImageAnalysisProtocol | null;
+    }
+  | {
       read_only: false;
       output_kind: "proposal_bundle";
-      proposal_protocol?: "yoao-ui-proposal/v1";
-      timeout_ms?: number;
-      input_schema?: Record<string, unknown>;
-    };
+      view_protocol?: "yoao-ui-view/v1" | null;
+      proposal_protocol?: "yoao-ui-proposal/v1" | null;
+      analysis_protocol?: null;
+    }
+);
+
+export type PluginUiSandboxMediaType = "application/javascript" | "text/javascript";
+export type PluginUiSandboxTarget = "web" | "desktop";
+export type PluginUiSandboxDataSource = "task_summary" | "backend_rpc";
+export type PluginUiSandboxSummaryField =
+  | "label"
+  | "type"
+  | "frame_index"
+  | "track_id"
+  | "is_locked";
+export type PluginUiSandboxAllowedAction =
+  | "focus_annotation"
+  | "seek_frame"
+  | "invoke_rpc"
+  | "analyze_image";
+
+export interface PluginUiSummaryFieldsV1 {
+  fields?: PluginUiSandboxSummaryField[];
+  attributes?: string[];
+}
+
+export interface PluginUiSandboxSpecV1 {
+  entry: string;
+  media_type?: PluginUiSandboxMediaType;
+  sha256: string;
+  size_bytes: number;
+  targets: PluginUiSandboxTarget[];
+  bridge_version?: string;
+  required_capabilities: string[];
+  data_source: PluginUiSandboxDataSource;
+  summary_fields?: PluginUiSummaryFieldsV1 | null;
+  allowed_actions?: PluginUiSandboxAllowedAction[];
+}
 
 export interface PluginUiPanelV1 {
   id: string;
   title: string;
   description?: string | null;
   slot?: "workbench.inspector";
-  renderer?: "declarative";
-  view_protocol?: "yoao-ui-view/v1";
+  renderer?: "declarative" | "webview";
+  view_protocol?: "yoao-ui-view/v1" | null;
   contexts: PluginUiContext[];
-  methods: string[];
+  methods?: string[];
   proposal_methods?: string[];
-  initial_method: string;
+  initial_method?: string | null;
+  sandbox?: PluginUiSandboxSpecV1 | null;
+  image_analysis?: PluginUiImageAnalysisSpecV1 | null;
 }
 
 export interface PluginUiManifestV1 {
   panels: PluginUiPanelV1[];
-  rpc_methods: PluginUiRpcMethodV1[];
+  rpc_methods?: PluginUiRpcMethodV1[];
 }
 
 export type PluginUiActionV1 =
@@ -844,3 +952,202 @@ export function patchSelectedAttributesBundle(params: {
   title?: string;
   summary?: string;
 }): Extract<ProposalBundleV1, { kind: "patch_selected_attributes" }>;
+
+export const PLUGIN_UI_SANDBOX_BRIDGE_VERSION: "1.1";
+export const PLUGIN_UI_SANDBOX_BRIDGE_MAJOR: 1;
+export const PLUGIN_UI_SANDBOX_BRIDGE_MINOR: 1;
+export const PLUGIN_UI_SANDBOX_UI_PROTOCOL: "yoao-sandbox-ui/v1";
+export const PLUGIN_UI_SANDBOX_MAX_SCRIPT_BYTES: 131072;
+export const PLUGIN_UI_SANDBOX_ENTRY_FILENAME: "panel.worker.js";
+export const PLUGIN_UI_SANDBOX_ALLOWED_ACTIONS: readonly PluginUiSandboxAllowedAction[];
+export const PLUGIN_UI_SANDBOX_BASE_CAPABILITIES: readonly string[];
+export const PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES: readonly [
+  "image.analyze_read_only", "overlay.heatmap_2d",
+];
+export const PLUGIN_UI_SANDBOX_SUPPORTED_CAPABILITIES: readonly string[];
+export const PLUGIN_UI_SANDBOX_DATA_SOURCES: readonly PluginUiSandboxDataSource[];
+export const PLUGIN_UI_SANDBOX_MAX_HOST_ACTIONS: 16;
+export const PLUGIN_UI_SANDBOX_MAX_SUMMARY_ATTRIBUTES: 16;
+export const PLUGIN_UI_SANDBOX_MEDIA_TYPES: readonly PluginUiSandboxMediaType[];
+export const PLUGIN_UI_SANDBOX_NODE_TYPES: readonly string[];
+export const PLUGIN_UI_SANDBOX_SUMMARY_FIELD_NAMES: readonly PluginUiSandboxSummaryField[];
+export const PLUGIN_UI_SANDBOX_TARGETS: readonly PluginUiSandboxTarget[];
+export const PLUGIN_UI_SANDBOX_TREE_MAX_BYTES: 262144;
+export const PLUGIN_UI_SANDBOX_TREE_MAX_DEPTH: 8;
+export const PLUGIN_UI_SANDBOX_TREE_MAX_NODES: 500;
+export const PLUGIN_SIGNATURE_SCHEMA: "yoao-plugin-signature/v1";
+export const PLUGIN_SIGNATURE_ALGORITHM: "ed25519";
+
+export interface SandboxInitV1 {
+  panel_id: string;
+  bridge_version: string;
+  capabilities: string[];
+  theme: "light" | "dark";
+  density: "default" | "workbench";
+}
+
+export interface SandboxHeatmapDisplayV1 {
+  visible: boolean;
+  colormap: HeatmapColormap;
+  opacity: number;
+}
+
+export interface SandboxHeatmapDisplayDirectiveV1 {
+  result_ref: string;
+  visible: boolean;
+  colormap?: HeatmapColormap;
+  opacity?: number;
+}
+
+export interface SandboxImageAnalysisContextV1 {
+  protocol: PluginUiImageAnalysisProtocol;
+  output_types: PluginUiImageAnalysisOutputType[];
+  models: PluginUiImageAnalysisModelSpecV1[];
+  status: "idle" | "running" | "ready" | "error";
+  error: string | null;
+  active_result: {
+    result_ref: string;
+    model_id: string;
+    target: Record<string, string>;
+    summary: string | null;
+    stats: { min: number; max: number; mean: number; nonzero_fraction: number };
+  } | null;
+  display: SandboxHeatmapDisplayV1 | null;
+}
+
+export type SandboxContextV1 =
+  | {
+      data_source: "task_summary";
+      image_analysis?: never;
+      summary: {
+        protocol: "yoao-task-summary/v1";
+        context: PluginUiContext;
+        mode: "annotate" | "review";
+        task_file_type: "image" | "video";
+        frame_index?: number | null;
+        truncated: boolean;
+        returned_count: number;
+        total_count: number;
+        approved_fields: string[];
+        approved_attributes: string[];
+        items: {
+          action_ref?: string;
+          label?: string | null;
+          type?: string | null;
+          frame_index?: number | null;
+          track_id?: string | null;
+          is_locked?: boolean | null;
+          attributes: Record<string, unknown>;
+        }[];
+      };
+    }
+  | {
+      data_source: "image_analysis";
+      image_analysis: SandboxImageAnalysisContextV1;
+    }
+  | {
+      data_source: "backend_rpc";
+      image_analysis?: SandboxImageAnalysisContextV1;
+      view: {
+        protocol: "yoao-ui-view-summary/v1";
+        title?: string | null;
+        summary?: string | null;
+        action_refs: { ref: string; label: string; kind: Exclude<PluginUiSandboxAllowedAction, "analyze_image"> }[];
+        tables: {
+          title?: string | null;
+          columns: { key: string; label: string; align?: string; mono?: boolean }[];
+          rows: { id: string; cells: Record<string, unknown>; action_ref?: string; tone?: string }[];
+        }[];
+      };
+    };
+
+export interface SandboxUiEventV1 {
+  event_id: string;
+  kind?: "click";
+  value?: string;
+  checked?: boolean;
+  id?: string;
+  column?: string;
+}
+
+interface SandboxHostActionBaseV1 {
+  id: string;
+  label: string;
+  style?: "default" | "primary" | "ghost";
+  disabled?: boolean;
+}
+
+export type SandboxHostActionV1 = SandboxHostActionBaseV1 & (
+  | { kind?: never; action_ref: string }
+  | {
+      kind: "analyze_image";
+      action_ref?: never;
+      model_id: string;
+      target?: Record<string, string>;
+      params?: Record<string, unknown>;
+    }
+);
+
+export interface SandboxUiTreeV1 {
+  protocol: "yoao-sandbox-ui/v1";
+  root: Record<string, unknown>;
+  host_actions?: SandboxHostActionV1[];
+  heatmap_display?: SandboxHeatmapDisplayDirectiveV1 | null;
+}
+
+export interface PluginSignatureDocumentV1 {
+  schema: "yoao-plugin-signature/v1";
+  algorithm: "ed25519";
+  key_id: string;
+  public_key_b64u: string;
+  payload_sha256: string;
+  signature_b64u: string;
+  signed_at?: string;
+}
+
+export function validateSandboxEntryPath(value: unknown, path?: string): string;
+export function parseBridgeVersion(version: unknown, path?: string): { major: number; minor: number };
+export function isBridgeVersionCompatible(requiredVersion: string, hostVersion?: string): boolean;
+export function validateSandboxSpec(sandbox: unknown, path?: string): PluginUiSandboxSpecV1;
+export function validateSandboxUiTree(payload: unknown): SandboxUiTreeV1;
+export function createSandboxPanel<TState = unknown>(
+  handlers: {
+    onInit?: (initInfo: SandboxInitV1) => TState;
+    onContext: (
+      ctx: SandboxContextV1,
+      state: TState | null,
+      initInfo: SandboxInitV1,
+    ) => SandboxUiTreeV1 | { state: TState; tree: SandboxUiTreeV1 } | null | undefined;
+    onEvent: (
+      evt: SandboxUiEventV1,
+      state: TState | null,
+      initInfo: SandboxInitV1,
+    ) => SandboxUiTreeV1 | { state: TState; tree: SandboxUiTreeV1 } | null | undefined;
+    onDispose?: (state: TState | null) => void;
+  },
+  workerScope?: Pick<typeof globalThis, "addEventListener" | "removeEventListener"> & {
+    postMessage: (msg: unknown) => void;
+  },
+): { dispose: () => void };
+export type BackendArtifactBindingV1 =
+  | { execution_mode: "container"; image_digest: string }
+  | { execution_mode: "uv_venv"; source_tree_sha256: string; lockfile_sha256: string };
+
+export function buildPluginSignaturePayload(
+  manifest: ExtensionManifestV1 | Record<string, unknown>,
+  backendArtifact?: BackendArtifactBindingV1 | Record<string, unknown> | null,
+): Record<string, unknown>;
+export function signPluginManifest(
+  manifest: ExtensionManifestV1 | Record<string, unknown>,
+  options: {
+    privateKeyPem: string | object;
+    keyId: string;
+    backendArtifact?: BackendArtifactBindingV1 | Record<string, unknown> | null;
+    signedAt?: string | null;
+  },
+): PluginSignatureDocumentV1;
+export function verifyPluginSignature(
+  manifest: ExtensionManifestV1 | Record<string, unknown>,
+  signatureDoc: PluginSignatureDocumentV1,
+  options?: { backendArtifact?: BackendArtifactBindingV1 | Record<string, unknown> | null },
+): boolean;

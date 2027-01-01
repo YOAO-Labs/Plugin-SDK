@@ -15,12 +15,15 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from yoao.contracts.lifecycle import validate_managed_lifecycle_evidence
 from yoao.contracts.plugin.ui import validate_plugin_proposal_bundle
 from yoao_plugin_sdk.auth import verify_bearer_token
-from yoao_plugin_sdk.inference.runtime.managed_pool import run_blocking_until_complete
+from yoao_plugin_sdk.inference.runtime.managed_pool import (
+    ManagedBuildTimeout,
+    run_blocking_until_complete,
+)
 from yoao_plugin_sdk.ui_view import (
     PLUGIN_UI_MAX_PAYLOAD_BYTES,
     UiViewValidationError,
@@ -33,6 +36,7 @@ from yoao.contracts.protocol_v2.lifecycle import (
     DIRECT_BOOT_ID_HEADER,
     GPU_ADMISSION_TOKEN_HEADER,
     GPU_GENERATION_HEADER,
+    AdmissionScope,
     GenerationTransitionRequest,
     TerminalDrainRequest,
     parse_gpu_admission_header_values,
@@ -390,8 +394,19 @@ def install_plugin_boundary(
             await self.inner_app(scope, receive, send)
 
     app.add_middleware(_PluginAdmissionMiddleware)
+    app.state.plugin_lifecycle_getter = lifecycle_getter
 
     return controller
+
+
+def _gpu_admission_headers(request: Request) -> tuple[str | None, str | None]:
+    try:
+        return parse_gpu_admission_header_values(
+            request.headers.getlist(GPU_GENERATION_HEADER),
+            request.headers.getlist(GPU_ADMISSION_TOKEN_HEADER),
+        ) or (None, None)
+    except ValueError as exc:
+        raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED) from exc
 
 
 def install_plugin_service(
@@ -433,14 +448,7 @@ def install_plugin_service(
             async def terminal_drain_signed(
                 body: GenerationTransitionRequest, request: Request
             ):
-                try:
-                    values = parse_gpu_admission_header_values(
-                        request.headers.getlist(GPU_GENERATION_HEADER),
-                        request.headers.getlist(GPU_ADMISSION_TOKEN_HEADER),
-                    )
-                except ValueError as exc:
-                    raise LifecycleHTTPError(LifecycleErrorCode.ADMISSION_DENIED) from exc
-                generation, admission_token = values or (None, None)
+                generation, admission_token = _gpu_admission_headers(request)
                 return await lifecycle().terminal_drain_signed(
                     body.generation, generation_header=generation, token=admission_token
                 )
@@ -448,14 +456,41 @@ def install_plugin_service(
     return True
 
 
+async def _rpc_payload(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if len(raw) > PLUGIN_UI_MAX_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Plugin RPC request exceeds 256 KiB")
+    try:
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Plugin RPC body must be a JSON object")
+    return payload
+
+
+async def _invoke_rpc(handler: Callable[[dict[str, Any]], Any], payload: dict[str, Any]) -> Any:
+    if iscoroutinefunction(handler) or iscoroutinefunction(type(handler).__call__):
+        result = handler(payload)
+    else:
+        result = await run_blocking_until_complete(copy_context().run, handler, payload)
+    return await result if isawaitable(result) else result
+
+
 def register_plugin_rpc_handlers(
     app: FastAPI,
     handlers: Mapping[str, Callable[[dict[str, Any]], Any]],
     *,
     proposal_handlers: Mapping[str, Callable[[dict[str, Any]], Any]] | None = None,
+    analysis_handlers: Mapping[str, Callable[[dict[str, Any]], Any]] | None = None,
     allowed_methods: Sequence[str] | None = None,
 ) -> None:
-    """Mount controlled POST /plugin-rpc/{method} read-only view and proposal handlers under plugin auth."""
+    """Register view/proposal RPCs and separately admitted image analysis workloads.
+
+    Analysis handlers receive the full host envelope and return a heatmap result dict.
+    Install the plugin boundary before registering them so admission uses the same
+    lifecycle as prediction, including drain and GPU generation checks.
+    """
     validated_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
     for name, fn in handlers.items():
         clean_name = validate_plugin_ui_identifier(name, label="rpc handler name")
@@ -468,11 +503,65 @@ def register_plugin_rpc_handlers(
                 f"RPC method {clean_name!r} cannot be registered as both a read-only view and a proposal handler"
             )
         validated_proposal_handlers[clean_name] = fn
+    validated_analysis_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    for name, fn in (analysis_handlers or {}).items():
+        clean_name = validate_plugin_ui_identifier(name, label="analysis handler name")
+        if clean_name in validated_handlers or clean_name in validated_proposal_handlers:
+            raise ValueError(f"Analysis method {clean_name!r} cannot also be a view or proposal handler")
+        validated_analysis_handlers[clean_name] = fn
     allowed_list = (
         list(allowed_methods)
         if allowed_methods is not None
         else list(validated_handlers.keys())
     )
+
+    if validated_analysis_handlers:
+        from yoao_plugin_sdk.image_analysis import _AnalysisRequest
+
+        lifecycle_getter = getattr(app.state, "plugin_lifecycle_getter", None)
+        if lifecycle_getter is None:
+            raise ValueError("image analysis requires install_plugin_boundary or install_plugin_service")
+        if not validated_analysis_handlers.keys().isdisjoint(allowed_list):
+            raise ValueError("image analysis cannot be invoked by a UI view")
+
+        # /plugin-rpc/ is read-only and bypasses signed execution route admission.
+        @app.post("/plugin-image-analysis/{method}")
+        async def plugin_image_analysis(method: str, request: Request):
+            handler = validated_analysis_handlers.get(method)
+            if handler is None:
+                raise HTTPException(status_code=404, detail="Unknown image analysis method")
+            payload = await _rpc_payload(request)
+            try:
+                binding = _AnalysisRequest.model_validate(payload)
+                if binding.method != method:
+                    raise ValueError("method mismatch")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Invalid image analysis request") from exc
+            lifecycle = lifecycle_getter()
+            if lifecycle is None:
+                raise HTTPException(status_code=503, detail="backend not ready")
+            generation, token = _gpu_admission_headers(request)
+            operation = await lifecycle.begin_workload(
+                AdmissionScope.PREDICT, generation_header=generation, token=token
+            )
+            started = time.perf_counter()
+            try:
+                result = await _invoke_rpc(handler, payload)
+            except ManagedBuildTimeout as exc:
+                operation.track_future(exc.builder)
+                app.state.backend_routing_controller.track_background_future(exc.builder)
+                raise HTTPException(status_code=504, detail="Model build timed out") from exc
+            finally:
+                await operation.close()
+            try:
+                body = await run_blocking_until_complete(binding.encode_result, result)
+            except (ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=502, detail="Invalid image analysis result") from exc
+            return Response(
+                content=body,
+                media_type="application/json",
+                headers={"X-YOAO-Plugin-Duration-Ms": f"{(time.perf_counter() - started) * 1000:.3f}"},
+            )
 
     @app.post("/plugin-rpc/{method}")
     async def plugin_rpc_dispatch(method: str, request: Request):
@@ -488,22 +577,9 @@ def register_plugin_rpc_handlers(
         )
         if handler is None:
             raise HTTPException(status_code=404, detail="Unknown plugin RPC method")
-        raw = await request.body()
-        if len(raw) > PLUGIN_UI_MAX_PAYLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Plugin RPC request exceeds 256 KiB")
-        try:
-            payload = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=422, detail="Plugin RPC body must be a JSON object")
+        payload = await _rpc_payload(request)
         t_handler = time.perf_counter()
-        if iscoroutinefunction(handler) or iscoroutinefunction(type(handler).__call__):
-            result = handler(payload)
-        else:
-            result = await run_blocking_until_complete(copy_context().run, handler, payload)
-        if isawaitable(result):
-            result = await result
+        result = await _invoke_rpc(handler, payload)
         if is_proposal:
             try:
                 validated = validate_plugin_proposal_bundle(

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
+import * as sdk from "@yoao/plugin-sdk";
+const {
   EXTENSION_MANIFEST_SCHEMA,
   FORMAT_ADAPTER_PROTOCOL_VERSION,
   INFERENCE_CAPABILITIES,
@@ -19,11 +21,13 @@ import {
   SHA256_PATTERN,
   TRAINER_PROTOCOL_VERSION,
   bboxCandidate,
+  buildPluginSignaturePayload,
   canonicalJsonDigest,
   patchSelectedAttributesBundle,
   polygonCandidate,
   proposeCandidatesBundle,
   readSecret,
+  signPluginManifest,
   trainerEntrypointDigest,
   validateCatalogArtifacts,
   validateConfigResult,
@@ -39,7 +43,11 @@ import {
   validateTrainSpec,
   validateTrainerCapabilities,
   verifyBearerToken,
-} from "@yoao/plugin-sdk";
+  verifyPluginSignature,
+} = sdk;
+
+const sdkMetadata = new URL("../package.json", import.meta.resolve("@yoao/plugin-sdk"));
+const legacySdk = JSON.parse(fs.readFileSync(sdkMetadata, "utf8")).version.startsWith("0.3.");
 
 const DIGEST_A = "a".repeat(64);
 const DIGEST_B = "b".repeat(64);
@@ -853,6 +861,183 @@ function uvInferenceManifest() {
   };
 }
 
+function analysisManifest(mixed = false) {
+  const manifest = uvInferenceManifest();
+  manifest.ui = {
+    panels: [{
+      id: "attribution",
+      title: "Attribution",
+      renderer: "webview",
+      contexts: ["annotate:image", "review:image"],
+      sandbox: {
+        entry: "panel.worker.js",
+        sha256: DIGEST_C,
+        size_bytes: 1024,
+        targets: ["web", "desktop"],
+        bridge_version: "1.1",
+        data_source: "backend_rpc",
+        required_capabilities: ["image.analyze_read_only", "overlay.heatmap_2d"],
+        allowed_actions: ["analyze_image"],
+      },
+      image_analysis: {
+        protocol: "yoao-image-analysis/v1",
+        method: "analyze_heatmap",
+        output_types: ["heatmap_2d"],
+        models: [{
+          model_id: "ocr-e2e",
+          display_name: "OCR",
+          target_groups: [{
+            key: "layer",
+            label: "Layer",
+            default: "encoder",
+            options: [{ value: "encoder", label: "Encoder" }, { value: "decoder", label: "Decoder" }],
+          }],
+          supported_colormaps: ["inferno", "turbo"],
+          default_opacity: 0.55,
+        }],
+      },
+    }],
+    rpc_methods: [{
+      name: "analyze_heatmap",
+      read_only: true,
+      output_kind: "image_analysis_heatmap",
+      analysis_protocol: "yoao-image-analysis/v1",
+      timeout_ms: 30_000,
+    }],
+  };
+  if (mixed) {
+    const panel = manifest.ui.panels[0];
+    panel.contexts.push("review:video");
+    panel.sandbox.required_capabilities.push("rpc.read_only");
+    panel.methods = ["inspect"];
+    panel.initial_method = "inspect";
+    manifest.ui.rpc_methods.push({ name: "inspect", read_only: true });
+  }
+  return manifest;
+}
+
+const analysisArtifact = {
+  execution_mode: "uv_venv",
+  source_tree_sha256: DIGEST_B,
+  lockfile_sha256: DIGEST_A,
+};
+
+if (legacySdk) {
+  test("declarative SDK rejects analysis-only and mixed panels instead of ignoring their permissions", () => {
+    for (const mixed of [false, true]) {
+      const manifest = analysisManifest(mixed);
+      assert.throws(() => validateManifest(manifest), /analysis_protocol/);
+      delete manifest.ui.rpc_methods[0].analysis_protocol;
+      assert.throws(() => validateManifest(manifest), /output_kind/);
+    }
+  });
+} else {
+  test("analysis bridge advertises the protocol and both permissions", () => {
+    const panel = analysisManifest().ui.panels[0];
+    assert.equal(sdk.PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL, panel.image_analysis.protocol);
+    assert.deepEqual(sdk.PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES, panel.sandbox.required_capabilities);
+  });
+
+  test("image analysis and mixed panels pass CLI validation and sign the exact authored manifest", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "yoao-analysis-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const cli = fileURLToPath(new URL("./cli.mjs", import.meta.resolve("@yoao/plugin-sdk")));
+    const manifestPath = path.join(dir, "manifest.json");
+    const validate = (manifest) => {
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+      return spawnSync(process.execPath, [cli, "validate", manifestPath], { encoding: "utf8" });
+    };
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const options = { keyId: "author", privateKeyPem: privateKey, backendArtifact: analysisArtifact };
+    for (const mixed of [false, true]) {
+      const authored = analysisManifest(mixed);
+      const result = validate(authored);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).plugin_id, authored.plugin_id);
+      const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, "utf8")));
+      const payload = buildPluginSignaturePayload(manifest, analysisArtifact);
+      assert.equal(payload.manifest_sha256, canonicalJsonDigest(authored));
+      assert.deepEqual(payload.panels[0].methods, mixed ? ["inspect"] : []);
+      assert.deepEqual(payload.panels[0].sandbox.allowed_actions, ["analyze_image"]);
+      const signature = signPluginManifest(manifest, options);
+      assert.equal(signature.payload_sha256, canonicalJsonDigest(payload));
+      assert.equal(verifyPluginSignature(authored, signature, options), true);
+      authored.ui.panels[0].image_analysis.models[0].target_groups[0].default = "decoder";
+      assert.equal(verifyPluginSignature(authored, signature, options), false);
+    }
+
+    const invalid = analysisManifest();
+    invalid.ui.panels[0].contexts.push("review:video");
+    const result = validate(invalid);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /video contexts/);
+    assert.throws(() => buildPluginSignaturePayload(invalid, analysisArtifact), /video contexts/);
+    assert.throws(() => signPluginManifest(invalid, options), /video contexts/);
+    assert.throws(() => signPluginManifest(analysisManifest(), { ...options, backendArtifact: null }), /backend_artifact/);
+    assert.throws(() => buildPluginSignaturePayload(analysisManifest(), {
+      ...analysisArtifact, lockfile_sha256: "unbound",
+    }), /lockfile_sha256/);
+  });
+
+  test("image analysis remains a distinct opt-in method, never an ordinary RPC or initial view", () => {
+    const check = (change, error) => {
+      const manifest = analysisManifest(true);
+      change(manifest.ui.panels[0], ...manifest.ui.rpc_methods);
+      assert.throws(() => validateManifest(manifest), error);
+    };
+    check((panel) => { panel.renderer = "declarative"; }, /backend_rpc webview/);
+    check((panel) => { panel.sandbox.data_source = "task_summary"; }, /backend_rpc webview/);
+    check((panel) => { panel.contexts = ["review:video"]; }, /image context/);
+    check((panel) => { delete panel.image_analysis; }, /image_analysis/);
+    check((panel) => { panel.sandbox.required_capabilities.splice(1, 1); }, /overlay.heatmap_2d/);
+    check((panel) => { panel.sandbox.allowed_actions = []; }, /analyze_image/);
+    check((panel) => { panel.image_analysis.method = "missing"; }, /image_analysis.method/);
+    check((panel) => { panel.initial_method = "analyze_heatmap"; }, /image_analysis.method/);
+    check((panel) => { panel.methods.push("analyze_heatmap"); }, /image_analysis.method/);
+    check((_, method) => { method.output_kind = "ui_view"; }, /analysis_protocol/);
+    check((_, method) => { method.read_only = false; }, /read_only=false/);
+    check((_, method) => { method.analysis_protocol = "other/v1"; }, /analysis_protocol/);
+    check((_, method) => { method.proposal_protocol = "yoao-ui-proposal/v1"; }, /proposal_protocol/);
+    check((_, method) => { method.timeout_ms = 30_001; }, /timeout_ms/);
+    check((_, _method, view) => { view.timeout_ms = 15_001; }, /timeout_ms/);
+
+    const minimal = analysisManifest();
+    const panel = minimal.ui.panels[0];
+    panel.methods = [];
+    panel.initial_method = null;
+    panel.image_analysis = { method: "analyze_heatmap", models: [{ model_id: "ocr-e2e" }] };
+    delete minimal.ui.rpc_methods[0].analysis_protocol;
+    minimal.ui.rpc_methods[0].view_protocol = null;
+    validateManifest(minimal);
+    panel.view_protocol = "yoao-ui-view/v1";
+    assert.throws(() => validateManifest(minimal), /view_protocol/);
+  });
+
+  test("image analysis declarations bound models, choices, target text and display defaults", () => {
+    const check = (change, error) => {
+      const { ui } = analysisManifest();
+      const spec = ui.panels[0].image_analysis;
+      const model = spec.models[0];
+      change(spec, model, model.target_groups[0]);
+      assert.throws(() => validatePluginUiManifest(ui), error);
+    };
+    check((spec) => { spec.protocol = "other/v1"; }, /protocol/);
+    check((spec) => { spec.output_types = ["heatmap_3d"]; }, /output_types/);
+    check((spec) => { spec.models = []; }, /models/);
+    check((spec, model) => { spec.models.push(model); }, /duplicate model/);
+    check((_, model) => { model.model_id = "https://host/model"; }, /model_id/);
+    check((_, model) => { model.source = "raw"; }, /unexpected field/);
+    check((_, model) => { model.default_colormap = "jet"; }, /default_colormap/);
+    check((_, model) => { model.default_opacity = NaN; }, /default_opacity/);
+    check((_, model) => { model.supported_colormaps = ["inferno", "inferno"]; }, /duplicate/);
+    check((_, model, group) => { model.target_groups.push(group); }, /duplicate group/);
+    check((_, _model, group) => { group.default = "other"; }, /default/);
+    check((_, _model, group) => { group.options[0].value = "data:raw"; }, /URLs/);
+    check((_, _model, group) => { group.options.push(group.options[0]); }, /duplicate option/);
+    check((_, _model, group) => { group.options = Array(257).fill(group.options[0]); }, /256/);
+  });
+}
+
 function ocrWeightPlan() {
   const asset = { path: "models/ocr.bin", size_bytes: 1, sha256: DIGEST_A };
   return {
@@ -952,6 +1137,24 @@ test("runtime targets inherit capabilities across devices but compatibility only
   assert.throws(() => check(cuda), /managed_models/);
   check({ ...cuda, capabilities: ["inference"] });
   check({ ...cuda, managed_model_compatibility: [{ ...entry, runtime_device: "cuda" }] });
+});
+
+test("UV sources use a validated per-target entrypoint before the deployer pins uv.lock", () => {
+  const source = withRuntimeTarget(uvInferenceManifest());
+  delete source.entrypoint;
+  delete source.extension.lockfile;
+  delete source.extension.lockfile_sha256;
+  const target = source.extension.runtime_targets[0];
+  assert.throws(() => validateManifest(withRuntimeTarget(source, { ...target, execution_mode: "container" })), /entrypoint/);
+  if (legacySdk) {
+    assert.throws(() => validateManifest(source), /requires entrypoint/);
+    source.entrypoint = ["python", "-m", "uvicorn", "main:app"];
+    assert.throws(() => validateManifest(source), /requires extension.lockfile_sha256/);
+    source.extension.lockfile = "uv.lock";
+    source.extension.lockfile_sha256 = DIGEST_A;
+  }
+  assert.equal(validateManifest(source).extension.runtime_targets[0].entrypoint[0], "python");
+  assert.throws(() => validateManifest(withRuntimeTarget(source, { ...target, entrypoint: [] })), /entrypoint/);
 });
 
 test("uv_venv manifest, target catalog matrix, and trainerEntrypointDigest", () => {

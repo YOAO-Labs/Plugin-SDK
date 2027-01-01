@@ -19,9 +19,22 @@ export {
 export { validateThemeTokens } from "./theme.mjs";
 export { readSecret, verifyBearerToken } from "./auth.mjs";
 export {
+  PLUGIN_UI_IDENTIFIER_RE,
+  UiViewValidationError,
+  validatePluginUiIdentifier,
+} from "./ui-validation.mjs";
+export {
+  PLUGIN_UI_HEATMAP_COLORMAPS,
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_MODELS,
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTION_GROUPS,
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_OPTIONS,
+  PLUGIN_UI_IMAGE_ANALYSIS_MAX_TIMEOUT_MS,
+  PLUGIN_UI_IMAGE_ANALYSIS_OUTPUT_TYPES,
+  PLUGIN_UI_IMAGE_ANALYSIS_PROTOCOL,
+} from "./image-analysis.mjs";
+export {
   PLUGIN_UI_ACTION_KINDS,
   PLUGIN_UI_CONTEXTS,
-  PLUGIN_UI_IDENTIFIER_RE,
   PLUGIN_UI_MAX_INPUT_SCHEMA_BYTES,
   PLUGIN_UI_MAX_INPUT_SCHEMA_DEPTH,
   PLUGIN_UI_MAX_INPUT_SCHEMA_PROPERTIES,
@@ -39,7 +52,6 @@ export {
   PLUGIN_UI_VIEW_MAX_DEPTH,
   PLUGIN_UI_VIEW_MAX_NODES,
   PLUGIN_UI_VIEW_PROTOCOL,
-  UiViewValidationError,
   actionBar,
   alert,
   focusAnnotation,
@@ -57,7 +69,6 @@ export {
   tableRow,
   uiView,
   validateBoundedInputSchema,
-  validatePluginUiIdentifier,
   validatePluginUiManifest,
   validateUiView,
 } from "./ui-view.mjs";
@@ -96,3 +107,38 @@ export {
   validateTrainSpec,
   validateTrainerCapabilities,
 } from "./trainer.mjs";
+export {
+  PLUGIN_SIGNATURE_ALGORITHM,
+  PLUGIN_SIGNATURE_SCHEMA,
+  buildPluginSignaturePayload,
+  signPluginManifest,
+  verifyPluginSignature,
+} from "./signing.mjs";
+export {
+  PLUGIN_UI_SANDBOX_ALLOWED_ACTIONS,
+  PLUGIN_UI_SANDBOX_BASE_CAPABILITIES,
+  PLUGIN_UI_SANDBOX_BRIDGE_MAJOR,
+  PLUGIN_UI_SANDBOX_BRIDGE_MINOR,
+  PLUGIN_UI_SANDBOX_BRIDGE_VERSION,
+  PLUGIN_UI_SANDBOX_DATA_SOURCES,
+  PLUGIN_UI_SANDBOX_ENTRY_FILENAME,
+  PLUGIN_UI_SANDBOX_IMAGE_ANALYSIS_CAPABILITIES,
+  PLUGIN_UI_SANDBOX_MAX_HOST_ACTIONS,
+  PLUGIN_UI_SANDBOX_MAX_SCRIPT_BYTES,
+  PLUGIN_UI_SANDBOX_MAX_SUMMARY_ATTRIBUTES,
+  PLUGIN_UI_SANDBOX_MEDIA_TYPES,
+  PLUGIN_UI_SANDBOX_NODE_TYPES,
+  PLUGIN_UI_SANDBOX_SUMMARY_FIELD_NAMES,
+  PLUGIN_UI_SANDBOX_SUPPORTED_CAPABILITIES,
+  PLUGIN_UI_SANDBOX_TARGETS,
+  PLUGIN_UI_SANDBOX_TREE_MAX_BYTES,
+  PLUGIN_UI_SANDBOX_TREE_MAX_DEPTH,
+  PLUGIN_UI_SANDBOX_TREE_MAX_NODES,
+  PLUGIN_UI_SANDBOX_UI_PROTOCOL,
+  createSandboxPanel,
+  isBridgeVersionCompatible,
+  parseBridgeVersion,
+  validateSandboxEntryPath,
+  validateSandboxSpec,
+  validateSandboxUiTree,
+} from "./sandbox-bridge.mjs";
